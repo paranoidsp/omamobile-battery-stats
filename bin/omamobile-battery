@@ -1,0 +1,1662 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""omamobile-battery: battery usage stats for Linux phones, modelled on Android BatteryStats.
+
+  omamobile-battery [summary] [--since full|unplug|boot] [-H HOURS] [-n N] [--json]
+                                 per-app and per-component use, drain rates, wakeups
+  omamobile-battery apps|components|wakeups [same options]
+  omamobile-battery sessions [-H HOURS]   charge / discharge sessions
+  omamobile-battery now [--json]          battery reading right now
+  omamobile-battery status                daemon, profile, data files, measured overhead
+  omamobile-battery flush                 ask the daemon to write its RAM window to disk now
+  omamobile-battery daemon                the collector (omamobile-battery-stats.service)
+  omamobile-battery profile [show]        the power profile in use and where it came from
+  omamobile-battery profile extract (--apk APK... | --image-dir DIR | --device) [-o OUT.json]
+                                 convert a stock Android power_profile.xml (read-only)
+  Compatibility with mobile-os-battery: procs (= apps), sample (one reading, not stored).
+
+The daemon samples /proc and /sys every SAMPLE_INTERVAL s (SAMPLE_INTERVAL_SCREEN_OFF when
+the screen is off), keeps the current window in RAM (mirrored to /run for the CLI), and
+appends one compact rollup line to STATE_DIR/rollups.jsonl every ROLLUP_INTERVAL s, on
+plug/unplug, before suspend (rate-limited) and at shutdown. Energy is estimated from the
+power profile (mA per CPU cluster and frequency, screen, radios, GPS, audio, ...) like
+Android's BatteryStats, and compared with what the fuel gauge measured.
+Config: /etc/omamobile/battery-stats.conf (KEY=VALUE). Test hooks: OMB_ROOT, OMB_STATE_DIR,
+OMB_RUN_DIR, OMB_CONF, OMB_SHARE.
+"""
+import glob
+import json
+import os
+import signal
+import struct
+import subprocess
+import sys
+import time
+import zipfile
+
+VERSION = "0.1.0"
+SCHEMA = "omamobile-battery-stats/1"
+ROOT = os.environ.get("OMB_ROOT", "")
+SHARE = os.environ.get("OMB_SHARE", "/usr/share/omamobile-battery-stats")
+CONF_PATH = os.environ.get("OMB_CONF", "/etc/omamobile/battery-stats.conf")
+HZ = os.sysconf("SC_CLK_TCK")
+
+DEFAULTS = {
+    "SAMPLE_INTERVAL": "30",
+    "SAMPLE_INTERVAL_SCREEN_OFF": "120",
+    "ROLLUP_INTERVAL": "900",
+    "SUSPEND_FLUSH_MIN_GAP": "300",
+    "STATE_DIR": "/var/lib/mobile-os/battery-stats",
+    "RUN_DIR": "/run/omamobile-battery-stats",
+    "ROLLUP_MAX_BYTES": "2097152",
+    "ROLLUP_KEEP": "2",
+    "APPS_PER_ROLLUP": "30",
+    "WAKEUPS_PER_ROLLUP": "25",
+    "PROFILE": "auto",
+    "GPS_PROCS": "geoclue gpsd",
+    "WIFI_IFACES": "wlan*",
+    "CELL_IFACES": "rmnet_data* qmapmux* wwan* rmnet_ipa*",
+    "WIFI_TAIL_S": "0.2",
+    "CELL_TAIL_S": "10",
+    "WIFI_BYTES_PER_S": "5000000",
+    "CELL_BYTES_PER_S": "2000000",
+}
+
+COMPONENT_LABELS = {
+    "screen": "Screen", "cpu": "CPU (apps and system)", "cpu_awake": "Awake base (CPU idle, not suspended)",
+    "suspend": "Suspended (deep idle)", "gpu": "GPU", "wifi": "Wi-Fi", "cell": "Mobile network",
+    "bt": "Bluetooth", "gps": "GPS / location", "audio": "Audio DSP", "flashlight": "Flashlight",
+}
+
+
+# ---------------------------------------------------------------- small helpers
+
+def conf():
+    c = dict(DEFAULTS)
+    for path in (CONF_PATH,):
+        try:
+            with open(path) as f:
+                for line in f:
+                    line = line.split("#", 1)[0].strip()
+                    if "=" in line:
+                        k, v = line.split("=", 1)
+                        c[k.strip()] = v.strip().strip('"')
+        except OSError:
+            pass
+    if os.environ.get("OMB_STATE_DIR"):
+        c["STATE_DIR"] = os.environ["OMB_STATE_DIR"]
+    if os.environ.get("OMB_RUN_DIR"):
+        c["RUN_DIR"] = os.environ["OMB_RUN_DIR"]
+    return c
+
+
+def P(path):
+    return ROOT + path
+
+
+def rd(path):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def rdi(path):
+    v = rd(path)
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def clocks():
+    """(wall, monotonic, boottime). OMB_ROOT/clock (JSON) overrides them in tests."""
+    if ROOT:
+        c = rd(P("/clock"))
+        if c:
+            j = json.loads(c)
+            return j["wall"], j["mono"], j["boot"]
+    return time.time(), time.clock_gettime(time.CLOCK_MONOTONIC), time.clock_gettime(time.CLOCK_BOOTTIME)
+
+
+def fnmatch_any(name, patterns):
+    import fnmatch
+    return any(fnmatch.fnmatch(name, p) for p in patterns.split())
+
+
+# ---------------------------------------------------------------- Android binary XML + profile extraction
+
+def axml_events(data):
+    """Minimal decoder for Android binary XML (AXML): [('start', tag, attrs) | ('end', tag) | ('text', s)]."""
+    strings, out = [], []
+    if len(data) < 8 or struct.unpack_from("<H", data, 0)[0] != 0x0003:
+        raise ValueError("not binary XML")
+    pos = 8
+    while pos + 8 <= len(data):
+        ctype, hsize, csize = struct.unpack_from("<HHI", data, pos)
+        if csize < 8:
+            break
+        if ctype == 0x0001:
+            n, _styles, flags, sstart, _ = struct.unpack_from("<IIIII", data, pos + 8)
+            offs = struct.unpack_from("<%dI" % n, data, pos + hsize)
+            base = pos + sstart
+            for o in offs:
+                p = base + o
+                if flags & 0x100:
+                    p += 2 if data[p] & 0x80 else 1
+                    ln = data[p]
+                    if ln & 0x80:
+                        ln = ((ln & 0x7F) << 8) | data[p + 1]
+                        p += 2
+                    else:
+                        p += 1
+                    strings.append(data[p:p + ln].decode("utf-8", "replace"))
+                else:
+                    ln = struct.unpack_from("<H", data, p)[0]
+                    p += 2
+                    if ln & 0x8000:
+                        ln = ((ln & 0x7FFF) << 16) | struct.unpack_from("<H", data, p)[0]
+                        p += 2
+                    strings.append(data[p:p + 2 * ln].decode("utf-16le", "replace"))
+        elif ctype == 0x0102:
+            _ns, name, astart, asize, acount = struct.unpack_from("<iiHHH", data, pos + 16)
+            attrs = {}
+            for i in range(acount):
+                a = pos + 16 + astart + i * asize
+                _ans, aname, araw, _vs, _r, vtype, vdata = struct.unpack_from("<iiiHBBI", data, a)
+                if vtype == 3:
+                    v = strings[vdata]
+                elif vtype == 4:
+                    v = struct.unpack("<f", struct.pack("<I", vdata))[0]
+                elif vtype in (0x10, 0x11, 0x12):
+                    v = struct.unpack("<i", struct.pack("<I", vdata))[0]
+                else:
+                    v = strings[araw] if araw >= 0 else vdata
+                attrs[strings[aname]] = v
+            out.append(("start", strings[name], attrs))
+        elif ctype == 0x0103:
+            out.append(("end", strings[struct.unpack_from("<i", data, pos + 20)[0]]))
+        elif ctype == 0x0104:
+            idx = struct.unpack_from("<i", data, pos + 16)[0]
+            out.append(("text", strings[idx] if idx >= 0 else ""))
+        pos += csize
+    return out
+
+
+def _num(s):
+    s = s.strip()
+    try:
+        return int(s)
+    except ValueError:
+        return float(s)
+
+
+def power_profile_from_axml(data):
+    """power_profile.xml (binary or text XML) -> {'items': {...}, 'arrays': {...}}."""
+    if data[:2] == b"\x03\x00":
+        events = axml_events(data)
+    else:
+        import xml.etree.ElementTree as ET
+        events = []
+
+        def walk(e):
+            events.append(("start", e.tag, dict(e.attrib)))
+            if e.text and e.text.strip():
+                events.append(("text", e.text))
+            for c in e:
+                walk(c)
+            events.append(("end", e.tag))
+        walk(ET.fromstring(data))
+    items, arrays, cur_item, cur_array, in_value = {}, {}, None, None, False
+    for ev in events:
+        if ev[0] == "start":
+            if ev[1] == "item":
+                cur_item = ev[2].get("name")
+            elif ev[1] == "array":
+                cur_array = ev[2].get("name")
+                arrays[cur_array] = []
+            elif ev[1] == "value":
+                in_value = True
+        elif ev[0] == "end":
+            if ev[1] == "item":
+                cur_item = None
+            elif ev[1] == "array":
+                cur_array = None
+            elif ev[1] == "value":
+                in_value = False
+        elif ev[0] == "text" and ev[1].strip():
+            try:
+                if cur_item:
+                    items[cur_item] = _num(ev[1])
+                elif cur_array and in_value:
+                    arrays[cur_array].append(_num(ev[1]))
+            except ValueError:
+                pass
+    return {"items": items, "arrays": arrays}
+
+
+def overlay_info(z):
+    """(priority, targetPackage) of a static RRO apk, or None."""
+    try:
+        for ev in axml_events(z.read("AndroidManifest.xml")):
+            if ev[0] == "start" and ev[1] == "overlay":
+                pr = ev[2].get("priority", 0)
+                return (pr if isinstance(pr, int) else 0, ev[2].get("targetPackage"))
+    except (KeyError, ValueError, struct.error, IndexError):
+        pass
+    return None
+
+
+def profile_from_apks(apks):
+    """Pick the power_profile.xml Android itself would use: the highest-priority static overlay that
+    targets 'android' and carries res/xml/power_profile.xml; else framework-res.apk's own."""
+    cands = []
+    for path in apks:
+        try:
+            z = zipfile.ZipFile(path)
+            data = z.read("res/xml/power_profile.xml")
+        except (OSError, KeyError, zipfile.BadZipFile):
+            continue
+        ov = overlay_info(z)
+        if ov and ov[1] == "android":
+            cands.append((ov[0], path, data))
+        elif ov is None:
+            cands.append((-1, path, data))      # framework-res.apk itself (base)
+    if not cands:
+        return None
+    cands.sort(key=lambda c: c[0])
+    pr, path, data = cands[-1]
+    prof = power_profile_from_axml(data)
+    prof["source"] = {"apk": os.path.basename(path), "overlay_priority": pr,
+                      "candidates": [[os.path.basename(c[1]), c[0]] for c in cands]}
+    return prof
+
+
+APK_PATHS = ["/overlay", "/system/framework/framework-res.apk", "/framework/framework-res.apk",
+             "/product/overlay", "/system/product/overlay", "/system/system_ext/overlay", "/system/vendor/overlay"]
+
+
+def debugfs_ls(img, path):
+    r = subprocess.run(["debugfs", "-c", "-R", "ls -p " + path, img], capture_output=True, text=True, timeout=60)
+    names = []
+    for line in r.stdout.splitlines():
+        f = line.strip().split("/")
+        if len(f) >= 6 and f[5] not in (".", "..") and f[2].startswith("10"):
+            names.append(f[5])
+    return names
+
+
+def debugfs_cat(img, path, dest):
+    with open(dest, "wb") as out:
+        subprocess.run(["debugfs", "-c", "-R", "cat " + path, img], stdout=out, stderr=subprocess.DEVNULL, timeout=120)
+    return os.path.getsize(dest) > 0
+
+
+def apks_from_ext4(images, workdir):
+    """Copy framework-res.apk and the overlay apks out of read-only ext4 images (files or block devices)
+    with debugfs -c (catastrophic = read-only; nothing is mounted, nothing written to the images)."""
+    got = []
+    for img in images:
+        tag = os.path.basename(img).replace(".img", "")
+        for d in APK_PATHS:
+            if d.endswith(".apk"):
+                files = [d] if debugfs_ls(img, os.path.dirname(d)).count(os.path.basename(d)) else []
+            else:
+                files = [d + "/" + n for n in debugfs_ls(img, d) if n.endswith(".apk")
+                         and ("framework" in n.lower() or "android" in n.lower() or "target" in n.lower()
+                              or "common" in n.lower())]
+            for f in files:
+                dest = os.path.join(workdir, tag + "__" + f.strip("/").replace("/", "_"))
+                if debugfs_cat(img, f, dest):
+                    got.append(dest)
+    return got
+
+
+def lp_partitions(super_dev, slot_suffix="_a"):
+    """Parse the Android dynamic-partition (LP) metadata of a super block device/image.
+    Returns {name: [(offset_bytes, length_bytes), ...]} for partitions ending in slot_suffix."""
+    with open(super_dev, "rb") as f:
+        f.seek(4096)
+        geo = f.read(4096)
+        magic, _gsize, _csum, meta_max, slots, _lbs = struct.unpack_from("<II32sIII", geo, 0)
+        if magic != 0x616C4467:
+            raise ValueError("no LP geometry")
+        f.seek(4096 + 4096 * 2)          # primary metadata, slot 0
+        hdr = f.read(256)
+        (hmagic, _maj, _min, hsize, _hc, tsize, _tc) = struct.unpack_from("<IHHI32sI32s", hdr, 0)
+        if hmagic != 0x414C5030:
+            raise ValueError("no LP header")
+        desc = struct.unpack_from("<IIIIIIIIIIII", hdr, 80)
+        f.seek(4096 + 4096 * 2 + hsize)
+        tables = f.read(tsize)
+    p_off, p_n, p_sz, e_off, e_n, e_sz = desc[0], desc[1], desc[2], desc[3], desc[4], desc[5]
+    exts = []
+    for i in range(e_n):
+        nsec, ttype, tdata, _src = struct.unpack_from("<QIQI", tables, e_off + i * e_sz)
+        exts.append((nsec, ttype, tdata))
+    out = {}
+    for i in range(p_n):
+        name, _attr, first, num, _grp = struct.unpack_from("<36sIIII", tables, p_off + i * p_sz)
+        name = name.split(b"\0")[0].decode()
+        if name.endswith(slot_suffix):
+            out[name[: -len(slot_suffix)]] = [(exts[j][2] * 512, exts[j][0] * 512) for j in range(first, first + num)
+                                              if exts[j][1] == 0]
+    return out
+
+
+def extract_from_device(workdir, slot="_a"):
+    """Read-only: stock partitions of the given slot. Physical system/vendor/odm partitions are read
+    directly; dynamic ones are copied out of super (read-only) into workdir first."""
+    byl = "/dev/disk/by-partlabel/"
+    images = []
+    for name in ("system", "system_ext", "product", "vendor", "odm"):
+        if os.path.exists(byl + name + slot):
+            images.append(byl + name + slot)
+    if not images and os.path.exists(byl + "super"):
+        for name, extents in lp_partitions(byl + "super", slot).items():
+            if name not in ("system", "system_ext", "product", "vendor", "odm") or not extents:
+                continue
+            dest = os.path.join(workdir, name + ".img")
+            with open(byl + "super", "rb") as src, open(dest, "wb") as out:
+                for off, ln in extents:
+                    src.seek(off)
+                    while ln > 0:
+                        chunk = src.read(min(ln, 1 << 22))
+                        if not chunk:
+                            break
+                        out.write(chunk)
+                        ln -= len(chunk)
+            images.append(dest)
+    return apks_from_ext4(images, workdir)
+
+
+def to_omamobile_profile(prof, name, compatible=None, how=""):
+    out = {"name": name, "compatible": compatible or [], "units": "mA (Android power_profile.xml)",
+           "source": dict(prof.get("source", {}), how=how), "items": prof["items"], "arrays": prof["arrays"]}
+    return out
+
+
+# ---------------------------------------------------------------- power profile model
+
+def dt_compatible():
+    raw = None
+    try:
+        with open(P("/proc/device-tree/compatible"), "rb") as f:
+            raw = f.read()
+    except OSError:
+        pass
+    return [c.decode(errors="replace") for c in (raw or b"").split(b"\0") if c]
+
+
+def find_profile(c):
+    """(path, how) of the profile to use."""
+    if c["PROFILE"] not in ("", "auto"):
+        return c["PROFILE"], "PROFILE in config"
+    cands = ["/etc/omamobile/battery-stats/profile.json"]
+    for comp in dt_compatible():
+        cands += ["/usr/lib/omamobile/battery-stats.d/%s.json" % comp, "%s/profiles/%s.json" % (SHARE, comp)]
+    cands.append("%s/profiles/default.json" % SHARE)
+    for cand in cands:
+        if os.path.exists(cand):
+            return cand, "auto"
+    return None, "none found"
+
+
+class Profile:
+    def __init__(self, data):
+        self.data = data
+        self.items = data.get("items", {})
+        self.arrays = data.get("arrays", {})
+        self.name = data.get("name", "?")
+        cores = self.arrays.get("cpu.clusters.cores") or []
+        self.clusters = []
+        for i, n in enumerate(cores):
+            self.clusters.append({
+                "cores": int(n),
+                "speeds": self.arrays.get("cpu.core_speeds.cluster%d" % i, []),
+                "power": self.arrays.get("cpu.core_power.cluster%d" % i, []),
+                "cluster_power": self.items.get("cpu.cluster_power.cluster%d" % i,
+                                                (self.arrays.get("cpu.cluster_power.cluster%d" % i) or [0])[0]),
+            })
+        it = self.items
+        # Android 11+ names first, then the legacy ones (cpu.idle = suspended, cpu.awake = awake).
+        if "cpu.suspend" in it:
+            self.suspend_ma, self.awake_ma = it["cpu.suspend"], it.get("cpu.idle", 0)
+        else:
+            self.suspend_ma, self.awake_ma = it.get("cpu.idle", 0), it.get("cpu.awake", 0)
+        self.active_ma = it.get("cpu.active", 0)
+
+    def get(self, k, d=0.0):
+        v = self.items.get(k)
+        if v is None:
+            a = self.arrays.get(k)
+            v = a[0] if a else d
+        return float(v)
+
+    @staticmethod
+    def at_freq(speeds, power, khz):
+        if not speeds or not power:
+            return 0.0
+        n = min(len(speeds), len(power))
+        best = min(range(n), key=lambda i: abs(speeds[i] - khz))
+        return float(power[best])
+
+    def gpu_ma(self, hz, max_hz):
+        freqs = self.arrays.get("omamobile.gpu.speeds")
+        pw = self.arrays.get("omamobile.gpu.power")
+        if freqs and pw:
+            return self.at_freq(freqs, pw, hz / 1000)
+        full = self.get("omamobile.gpu.active", 0)
+        return full * (hz / max_hz) if max_hz else full
+
+    def capacity(self):
+        return self.get("battery.capacity", 0) or None
+
+
+def load_profile(c):
+    path, how = find_profile(c)
+    if not path:
+        return Profile({"name": "empty"}), None, how
+    with open(path) as f:
+        return Profile(json.load(f)), path, how
+
+
+# ---------------------------------------------------------------- snapshot (cheap reads, every sample)
+
+class Sources:
+    """Paths found once at start (globs are the expensive part)."""
+
+    def __init__(self, c):
+        self.c = c
+        self.policies = []
+        for p in sorted(glob.glob(P("/sys/devices/system/cpu/cpufreq/policy*")), key=lambda s: int(s.rsplit("y", 1)[1])):
+            cpus = [int(x) for x in (rd(p + "/related_cpus") or rd(p + "/affected_cpus") or "").split()]
+            self.policies.append({"path": p, "cpus": cpus})
+        self.battery = self.charger = None
+        self.chargers = []
+        for d in sorted(glob.glob(P("/sys/class/power_supply/*"))):
+            t = rd(d + "/type")
+            if t == "Battery" and self.battery is None and rd(d + "/capacity") is not None:
+                self.battery = d
+            elif t in ("USB", "Mains", "USB_C", "USB_PD", "Wireless"):
+                self.chargers.append(d)
+        self.backlight = (sorted(glob.glob(P("/sys/class/backlight/*"))) or [None])[0]
+        self.gpu = None
+        for d in sorted(glob.glob(P("/sys/class/devfreq/*"))):
+            if "gpu" in os.path.basename(d) or "kgsl" in d:
+                self.gpu = d
+                break
+        self.gpu_rpm = None
+        if self.gpu:
+            real = os.path.realpath(self.gpu + "/device") if os.path.exists(self.gpu + "/device") else None
+            for cand in ([real + "/power"] if real else []) + glob.glob(P("/sys/devices/platform/soc@0/*.gpu/power")):
+                if os.path.exists(cand + "/runtime_active_time"):
+                    self.gpu_rpm = cand
+                    break
+        self.wifi = [d for d in sorted(glob.glob(P("/sys/class/net/*"))) if fnmatch_any(os.path.basename(d), c["WIFI_IFACES"])]
+        self.cell = [d for d in sorted(glob.glob(P("/sys/class/net/*"))) if fnmatch_any(os.path.basename(d), c["CELL_IFACES"])]
+        self.bt_rfkill = [d for d in glob.glob(P("/sys/class/rfkill/rfkill*")) if rd(d + "/type") == "bluetooth"]
+        self.bt_hci = sorted(glob.glob(P("/sys/class/bluetooth/hci*")))
+        self.modem = [d for d in glob.glob(P("/sys/class/remoteproc/remoteproc*"))
+                      if any(k in (rd(d + "/name") or "") for k in ("modem", "mpss"))]
+        self.pcm = sorted(glob.glob(P("/proc/asound/card*/pcm*p/sub*/status")))
+        self.flash = [d for d in glob.glob(P("/sys/class/leds/*")) if any(k in os.path.basename(d) for k in ("flash", "torch"))]
+        self.wakeup = P("/sys/class/wakeup")
+
+
+def read_stat_cpus():
+    """cpu index -> (busy, total) jiffies."""
+    out = {}
+    try:
+        with open(P("/proc/stat")) as f:
+            for line in f:
+                if not line.startswith("cpu") or line.startswith("cpu "):
+                    if not line.startswith("cpu"):
+                        break
+                    continue
+                v = line.split()
+                n = [int(x) for x in v[1:9]]
+                idle = n[3] + n[4]
+                out[int(v[0][3:])] = (sum(n) - idle, sum(n))
+    except OSError:
+        pass
+    return out
+
+
+def read_tis(path):
+    out = {}
+    try:
+        with open(path + "/stats/time_in_state") as f:
+            for line in f:
+                a = line.split()
+                if len(a) == 2:
+                    out[int(a[0])] = int(a[1])
+    except (OSError, ValueError):
+        pass
+    return out
+
+
+def read_procs():
+    """pid -> (comm, ticks, starttime, last_cpu, ppid). Raw os.open/os.read: this is the hot loop."""
+    out = {}
+    base = P("/proc") + "/"
+    for name in os.listdir(base):
+        if not name.isdigit():
+            continue
+        try:
+            fd = os.open(base + name + "/stat", os.O_RDONLY)
+            try:
+                s = os.read(fd, 1024)
+            finally:
+                os.close(fd)
+        except OSError:
+            continue
+        i, j = s.find(b"("), s.rfind(b")")
+        f = s[j + 2:].split()
+        try:
+            out[int(name)] = (s[i + 1:j].decode(errors="replace"), int(f[11]) + int(f[12]), int(f[19]), int(f[36]), int(f[1]))
+        except (IndexError, ValueError):
+            pass
+    return out
+
+
+def read_gpu_trans(path):
+    """freq(Hz) -> time(ms) from devfreq trans_stat."""
+    out = {}
+    try:
+        with open(path + "/trans_stat") as f:
+            for line in f:
+                line = line.replace("*", " ").strip()
+                if ":" not in line or line.startswith("From") or line.startswith(":"):
+                    continue
+                left, right = line.split(":", 1)
+                vals = right.split()
+                if left.strip().isdigit() and vals:
+                    out[int(left)] = int(vals[-1])
+    except (OSError, ValueError):
+        pass
+    return out
+
+
+def net_counts(dirs):
+    rx = tx = pk = 0
+    up = False
+    for d in dirs:
+        st = d + "/statistics/"
+        rx += rdi(st + "rx_bytes") or 0
+        tx += rdi(st + "tx_bytes") or 0
+        pk += (rdi(st + "rx_packets") or 0) + (rdi(st + "tx_packets") or 0)
+        up = up or rd(d + "/operstate") in ("up", "unknown") and (rdi(d + "/carrier") or 0) == 1
+    return {"bytes": rx + tx, "pkts": pk, "up": up}
+
+
+def screen_state(src):
+    """(on, brightness fraction)."""
+    d = src.backlight
+    if not d:
+        for drm in glob.glob(P("/sys/class/drm/card*-DSI-*")):
+            v = rd(drm + "/dpms")
+            if v:
+                return v == "On", 0.5
+        return False, 0.0
+    b = rdi(d + "/actual_brightness")
+    if b is None:
+        b = rdi(d + "/brightness") or 0
+    mx = rdi(d + "/max_brightness") or 1
+    blp = rdi(d + "/bl_power")
+    on = b > 0 and (blp is None or blp == 0)
+    return on, min(1.0, b / mx)
+
+
+def snapshot(src):
+    wall, mono, boot = clocks()
+    s = {"wall": wall, "mono": mono, "boot": boot, "cpus": read_stat_cpus(),
+         "tis": [read_tis(p["path"]) for p in src.policies], "procs": read_procs()}
+    b = src.battery
+    if b:
+        s["bat"] = {"cap": rdi(b + "/capacity"), "status": rd(b + "/status"), "ua": rdi(b + "/current_now"),
+                    "uv": rdi(b + "/voltage_now"), "temp": rdi(b + "/temp"), "cc": rdi(b + "/charge_counter"),
+                    "full": rdi(b + "/charge_full") or rdi(b + "/charge_full_design")}
+    s["plug"] = any(rd(d + "/online") == "1" for d in src.chargers)
+    s["screen"], s["bright"] = screen_state(src)
+    if src.gpu:
+        s["gpu_tr"] = read_gpu_trans(src.gpu)
+        s["gpu_cur"] = rdi(src.gpu + "/cur_freq")
+    if src.gpu_rpm:
+        s["gpu_act_ms"] = rdi(src.gpu_rpm + "/runtime_active_time")
+    s["wifi"] = net_counts(src.wifi)
+    s["cell"] = net_counts(src.cell)
+    s["modem_on"] = any(rd(d + "/state") == "running" for d in src.modem)
+    s["bt_on"] = bool(src.bt_hci) and bool(src.bt_rfkill) and all(
+        rd(d + "/soft") == "0" and rd(d + "/hard") == "0" for d in src.bt_rfkill)
+    s["audio"] = any((rd(p) or "").startswith("state: RUNNING") for p in src.pcm)
+    s["flash"] = any((rdi(d + "/brightness") or 0) > 0 for d in src.flash)
+    return s
+
+
+# ---------------------------------------------------------------- app labels
+
+def unescape(s):
+    import re
+    return re.sub(r"\\x([0-9a-fA-F]{2})", lambda m: chr(int(m.group(1), 16)), s)
+
+
+def label_cgroup(cg):
+    """cgroup v2 path -> (kind, label)."""
+    import re
+    parts = [p for p in cg.split("/") if p]
+    if not parts:
+        return "system", "init/kernel"
+    leaf = unescape(parts[-1])
+    if leaf.startswith("app-") and (leaf.endswith(".scope") or leaf.endswith(".service")):
+        x = leaf[4:].rsplit(".", 1)[0]
+        x = x.split("@", 1)[0]
+        x = re.sub(r"-[0-9]+$", "", x)
+        x = re.sub(r"-(?=[0-9a-f]*[0-9])[0-9a-f]{6,}$", "", x)
+        for pre in ("Hyprland-", "hyprland-", "niri-", "sway-", "gnome-", "flatpak-", "uwsm-", "dbus-:1.", "dbus-"):
+            if x.startswith(pre):
+                x = x[len(pre):]
+        x = re.sub(r"\.desktop$", "", x)
+        return "app", x or leaf
+    if leaf.endswith(".service"):
+        name = leaf[:-8]
+        if "user@" in cg and "session.slice" in cg:
+            return "session", name
+        if "user@" in cg:
+            return "user-service", name
+        return "system-service", name
+    if leaf.startswith("session-") and leaf.endswith(".scope"):
+        return "session", "login session"
+    return "system", leaf
+
+
+def app_label_for_cmdline(cmd):
+    """Chromium-style web apps: --app=URL / --app-id=ID."""
+    for a in cmd:
+        if a.startswith("--app="):
+            url = a[6:]
+            host = url.split("://", 1)[-1].split("/", 1)[0]
+            return "web:" + (host or url)
+        if a.startswith("--app-id="):
+            return "chrome-app:" + a[9:]
+    return None
+
+
+class Labeler:
+    def __init__(self):
+        self.cache = {}          # (pid, start) -> (kind, label, cgroup)
+        self.cg_web = {}         # cgroup -> web label
+        self.cg_checked = set()
+        self.hypr = {}           # cgroup -> class (from Hyprland clients)
+
+    def label(self, pid, start, comm, ppid):
+        key = (pid, start)
+        hit = self.cache.get(key)
+        if hit:
+            kind, lab, cg = hit
+            if kind == "app" and cg in self.cg_web:
+                return "app", self.cg_web[cg]
+            if cg in self.hypr and kind in ("session", "system"):
+                return "app", self.hypr[cg]
+            return kind, lab
+        if pid == 2 or ppid == 2:
+            self.cache[key] = ("kernel", "kernel", "")
+            return "kernel", "kernel"
+        cg = ""
+        line = rd(P("/proc/%d/cgroup" % pid)) or ""
+        for ln in line.splitlines():
+            if ln.startswith("0::"):
+                cg = ln[3:]
+        kind, lab = label_cgroup(cg)
+        try:
+            with open(P("/proc/%d/cmdline" % pid), "rb") as f:
+                cmd = f.read(4096).split(b"\0")
+            web = app_label_for_cmdline([c.decode(errors="replace") for c in cmd])
+        except OSError:
+            web = None
+        if web and cg:
+            self.cg_web[cg] = web
+            kind, lab = "app", web
+        elif kind == "app" and cg and cg not in self.cg_checked:
+            # a renderer may be labelled before its browser: look for --app= once per app cgroup
+            self.cg_checked.add(cg)
+            for other in (rd(P("/sys/fs/cgroup" + cg + "/cgroup.procs")) or "").split()[:64]:
+                try:
+                    with open(P("/proc/%s/cmdline" % other), "rb") as f:
+                        o = app_label_for_cmdline([x.decode(errors="replace") for x in f.read(4096).split(b"\0")])
+                except OSError:
+                    o = None
+                if o:
+                    self.cg_web[cg] = o
+                    break
+        if kind in ("system", "session") and lab in ("init/kernel", "login session"):
+            lab = comm
+        self.cache[key] = (kind, lab, cg)
+        if kind == "app" and cg in self.cg_web:
+            return "app", self.cg_web[cg]
+        return kind, lab
+
+    def prune(self, live):
+        for k in [k for k in self.cache if k[0] not in live]:
+            del self.cache[k]
+
+    def refresh_hyprland(self):
+        """Map Hyprland client pids to their class; used only for processes whose cgroup is generic."""
+        import socket
+        self.hypr = {}
+        for sock in glob.glob(P("/run/user/*/hypr/*/.socket.sock")):
+            try:
+                s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                s.settimeout(1.0)
+                s.connect(sock)
+                s.sendall(b"j/clients")
+                buf = b""
+                while True:
+                    chunk = s.recv(65536)
+                    if not chunk:
+                        break
+                    buf += chunk
+                s.close()
+                for cl in json.loads(buf.decode(errors="replace") or "[]"):
+                    pid = cl.get("pid")
+                    klass = cl.get("class") or cl.get("initialClass")
+                    if not pid or not klass:
+                        continue
+                    for ln in (rd(P("/proc/%d/cgroup" % pid)) or "").splitlines():
+                        if ln.startswith("0::"):
+                            kind, _ = label_cgroup(ln[3:])
+                            if kind in ("session", "system"):
+                                self.hypr[ln[3:]] = klass
+            except (OSError, ValueError):
+                continue
+
+
+# ---------------------------------------------------------------- GPU per process (DRM fdinfo)
+
+class GpuClients:
+    """Per-process GPU busy time from DRM fdinfo (drm-engine-gpu, ns). Only processes found holding a
+    /dev/dri fd are read each sample; discovery runs for new pids and fully once per rollup."""
+
+    def __init__(self):
+        self.fds = {}            # pid -> [fd numbers]
+        self.seen = set()
+
+    def discover(self, pids, full=False):
+        for pid in pids:
+            if not full and pid in self.seen:
+                continue
+            self.seen.add(pid)
+            fds = []
+            try:
+                for fd in os.listdir(P("/proc/%d/fd" % pid)):
+                    try:
+                        if os.readlink(P("/proc/%d/fd/%s" % (pid, fd))).startswith("/dev/dri/"):
+                            fds.append(fd)
+                    except OSError:
+                        pass
+            except OSError:
+                pass
+            if fds:
+                self.fds[pid] = fds
+            else:
+                self.fds.pop(pid, None)
+
+    def read(self):
+        out = {}
+        for pid, fds in list(self.fds.items()):
+            clients = {}
+            for fd in fds:
+                txt = rd(P("/proc/%d/fdinfo/%s" % (pid, fd)))
+                if txt is None:
+                    continue
+                cid, ns = None, 0
+                for line in txt.splitlines():
+                    if line.startswith("drm-client-id:"):
+                        cid = line.split(":", 1)[1].strip()
+                    elif line.startswith("drm-engine-") and line.rstrip().endswith("ns"):
+                        try:
+                            ns += int(line.split(":", 1)[1].split()[0])
+                        except ValueError:
+                            pass
+                if cid is not None:
+                    clients[cid] = ns
+            if clients:
+                out[pid] = sum(clients.values())
+            elif not os.path.exists(P("/proc/%d" % pid)):
+                del self.fds[pid]
+        return out
+
+    def prune(self, live):
+        self.seen &= set(live)
+        for pid in [p for p in self.fds if p not in live]:
+            del self.fds[pid]
+
+
+# ---------------------------------------------------------------- interval accounting
+
+def new_window(t):
+    return {"v": 1, "t0": t, "t1": t, "awake_s": 0.0, "susp_s": 0.0, "plug_s": 0.0,
+            "scr": {"on_s": 0.0, "off_s": 0.0, "on_mAh": 0.0, "off_mAh": 0.0, "on_drop": 0, "off_drop": 0,
+                    "bright_s": 0.0},
+            "meas": {"int_mAh": 0.0, "cc_mAh": None, "cap_drop": 0},
+            "comp": {}, "comp_s": {}, "apps": {}, "wake": {}, "susp": {}, "events": [], "self_cpu_s": 0.0}
+
+
+def add(d, k, v):
+    d[k] = d.get(k, 0.0) + v
+
+
+class Accountant:
+    def __init__(self, prof, src):
+        self.prof, self.src = prof, src
+        self.labeler = Labeler()
+        self.gpu = GpuClients()
+        self.c = src.c
+        self.cluster_of_cpu = {}
+        self.policy_cluster = []
+        clusters = prof.clusters
+        for i, pol in enumerate(src.policies):
+            ci = i if i < len(clusters) else None
+            if ci is not None and clusters[ci]["cores"] != len(pol["cpus"]):
+                match = [k for k, cl in enumerate(clusters) if cl["cores"] == len(pol["cpus"])]
+                ci = match[0] if len(match) == 1 else ci
+            self.policy_cluster.append(ci)
+            for cpu in pol["cpus"]:
+                self.cluster_of_cpu[cpu] = i
+
+    def interval(self, a, b, w, gpu_a, gpu_b):
+        """Account the interval between snapshots a and b into window w."""
+        prof, c = self.prof, self.c
+        awake = max(0.0, b["mono"] - a["mono"])
+        dt = max(awake, b["boot"] - a["boot"])
+        susp = max(0.0, dt - awake)
+        if dt <= 0:
+            return
+        w["t1"] = b["wall"]
+        w["awake_s"] += awake
+        w["susp_s"] += susp
+        plugged = a.get("plug") or b.get("plug")
+        if plugged:
+            w["plug_s"] += dt
+        mas = {}                                     # component -> mA*s
+        act = {}                                     # component -> active seconds
+
+        # CPU, per cluster: busy core-seconds x mean core mA at the time-in-state frequency mix
+        clusters = self.prof.clusters
+        cl_mas, cl_busy_j = {}, {}
+        any_busy = 0.0
+        for i, pol in enumerate(self.src.policies):
+            busy_j = 0
+            max_core = 0
+            for cpu in pol["cpus"]:
+                if cpu in a["cpus"] and cpu in b["cpus"]:
+                    d = b["cpus"][cpu][0] - a["cpus"][cpu][0]
+                    busy_j += max(0, d)
+                    max_core = max(max_core, d)
+            busy_s = busy_j / HZ
+            any_busy = max(any_busy, max_core / HZ)
+            ci = self.policy_cluster[i]
+            ma = 0.0
+            if ci is not None and ci < len(clusters):
+                cl = clusters[ci]
+                ta, tb = a["tis"][i], b["tis"][i]
+                deltas = {f: tb[f] - ta.get(f, 0) for f in tb}
+                tot = sum(v for v in deltas.values() if v > 0)
+                if tot > 0:
+                    mean = sum(v * prof.at_freq(cl["speeds"], cl["power"], f) for f, v in deltas.items() if v > 0) / tot
+                else:
+                    cur = max(tb, key=tb.get) if tb else 0
+                    mean = prof.at_freq(cl["speeds"], cl["power"], cur)
+                ma = busy_s * mean + min(awake, max_core / HZ) * float(cl["cluster_power"] or 0)
+            else:
+                ma = busy_s * prof.get("omamobile.cpu.default_core_ma", 100.0)
+            cl_mas[i] = ma
+            cl_busy_j[i] = busy_j
+        cpu_active_mas = min(awake, any_busy) * prof.active_ma
+        cpu_total = sum(cl_mas.values()) + cpu_active_mas
+        mas["cpu"] = cpu_total
+        act["cpu"] = sum(cl_busy_j.values()) / HZ
+
+        # per-process CPU ticks, split by the cluster the process last ran on
+        pa, pb = a["procs"], b["procs"]
+        per = {}                                     # label -> [kind, ticks, mAs, gpu_ns, gpu_mAs]
+        on_cluster = {}
+        rows = []
+        for pid, (comm, t, start, lastcpu, ppid) in pb.items():
+            prev = pa.get(pid)
+            if prev and prev[2] == start:
+                d = t - prev[1]
+            elif prev is None and start / HZ >= (a["boot"] - 1):
+                d = t                                # started inside the interval
+            else:
+                d = 0
+            if d <= 0:
+                continue
+            ci = self.cluster_of_cpu.get(lastcpu, 0)
+            on_cluster[ci] = on_cluster.get(ci, 0) + d
+            rows.append((pid, comm, start, ppid, d, ci))
+        tot_ticks = sum(r[4] for r in rows)
+        for pid, comm, start, ppid, d, ci in rows:
+            kind, lab = self.labeler.label(pid, start, comm, ppid)
+            denom = max(on_cluster.get(ci, 0), cl_busy_j.get(ci, 0))
+            m = cl_mas.get(ci, 0.0) * d / denom if denom else 0.0
+            m += cpu_active_mas * d / tot_ticks if tot_ticks else 0.0
+            e = per.setdefault(lab, [kind, 0, 0.0, 0, 0.0])
+            e[1] += d
+            e[2] += m
+        attributed = sum(e[2] for e in per.values())
+        rest = cpu_total - attributed
+        if rest > 0.01:
+            e = per.setdefault("kernel (irq, exited)", ["kernel", 0, 0.0, 0, 0.0])
+            e[2] += rest
+            e[1] += max(0, sum(cl_busy_j.values()) - tot_ticks)
+
+        # base: awake but idle, and suspended
+        mas["cpu_awake"] = awake * prof.awake_ma
+        mas["suspend"] = susp * prof.suspend_ma
+        act["cpu_awake"], act["suspend"] = awake, susp
+
+        # GPU: runtime-PM active time x mA at the devfreq frequency mix; split by DRM fdinfo busy ns
+        if "gpu_act_ms" in a and "gpu_act_ms" in b and a["gpu_act_ms"] is not None and b["gpu_act_ms"] is not None:
+            g_s = max(0, b["gpu_act_ms"] - a["gpu_act_ms"]) / 1000.0
+            tra, trb = a.get("gpu_tr", {}), b.get("gpu_tr", {})
+            dd = {f: trb[f] - tra.get(f, 0) for f in trb if trb[f] - tra.get(f, 0) > 0}
+            fmax = max(trb) if trb else (b.get("gpu_cur") or 0)
+            tot = sum(dd.values())
+            if tot:
+                ma = sum(v * prof.gpu_ma(f, fmax) for f, v in dd.items()) / tot
+            else:
+                ma = prof.gpu_ma(b.get("gpu_cur") or fmax, fmax)
+            mas["gpu"] = g_s * ma
+            act["gpu"] = g_s
+            gd = {}
+            for pid, ns in gpu_b.items():
+                if pid in gpu_a and ns >= gpu_a[pid] and pid in pb:
+                    gd[pid] = ns - gpu_a[pid]
+            gtot = sum(gd.values())
+            denom = max(gtot / 1e9, g_s)
+            for pid, ns in gd.items():
+                if ns <= 0 or not denom:
+                    continue
+                comm, _t, start, _cpu, ppid = pb[pid]
+                kind, lab = self.labeler.label(pid, start, comm, ppid)
+                e = per.setdefault(lab, [kind, 0, 0.0, 0, 0.0])
+                e[3] += ns
+                e[4] += mas["gpu"] * (ns / 1e9) / denom
+            g_attr = sum(e[4] for e in per.values())
+            if mas["gpu"] - g_attr > 0.01:
+                e = per.setdefault("gpu (unattributed)", ["system", 0, 0.0, 0, 0.0])
+                e[4] += mas["gpu"] - g_attr
+
+        # screen
+        on_a, on_b = a["screen"], b["screen"]
+        on_s = awake if on_a and on_b else (awake / 2 if on_a or on_b else 0.0)
+        bright = (a["bright"] + b["bright"]) / 2
+        mas["screen"] = on_s * (prof.get("screen.on") + prof.get("screen.full") * bright)
+        act["screen"] = on_s
+        w["scr"]["bright_s"] += on_s * bright
+
+        # radios
+        for key, tail, bps, on_key, act_key, on_flag in (
+                ("wifi", "WIFI_TAIL_S", "WIFI_BYTES_PER_S", "wifi.on", "wifi.active", None),
+                ("cell", "CELL_TAIL_S", "CELL_BYTES_PER_S", "radio.on", "radio.active", "modem_on")):
+            na, nb = a[key], b[key]
+            dbytes = max(0, nb["bytes"] - na["bytes"])
+            dpk = max(0, nb["pkts"] - na["pkts"])
+            up = na["up"] or nb["up"] or (on_flag and (a.get(on_flag) or b.get(on_flag)))
+            active = min(dt, float(c[tail]) + dbytes / float(c[bps])) if dpk else 0.0
+            if key == "cell":
+                bins = prof.arrays.get("radio.on") or [prof.get("radio.on")]
+                on_ma = float(bins[len(bins) // 2]) if bins else 0.0
+            else:
+                on_ma = prof.get(on_key)
+            mas[key] = (dt * on_ma if up else 0.0) + active * prof.get(act_key)
+            act[key] = active
+        bt = a.get("bt_on") and b.get("bt_on")
+        mas["bt"] = dt * prof.get("bluetooth.on") if bt else 0.0
+        act["bt"] = dt if bt else 0.0
+        gps_names = set(c["GPS_PROCS"].split())
+        gps = any(p[0] in gps_names for p in pb.values())
+        mas["gps"] = dt * prof.get("gps.on") if gps else 0.0
+        act["gps"] = dt if gps else 0.0
+        aud = awake if a["audio"] and b["audio"] else (awake / 2 if a["audio"] or b["audio"] else 0.0)
+        mas["audio"] = aud * (prof.get("dsp.audio") or prof.get("audio"))
+        act["audio"] = aud
+        fl = awake if a["flash"] and b["flash"] else (awake / 2 if a["flash"] or b["flash"] else 0.0)
+        mas["flashlight"] = fl * prof.get("camera.flashlight")
+        act["flashlight"] = fl
+
+        for k, v in mas.items():
+            add(w["comp"], k, v / 3600.0)
+        for k, v in act.items():
+            add(w["comp_s"], k, v)
+        for lab, (kind, ticks, m, gns, gm) in per.items():
+            e = w["apps"].setdefault(lab, [kind, 0.0, 0.0, 0.0])
+            e[1] += ticks / HZ
+            e[2] += gns / 1e9
+            e[3] += (m + gm) / 3600.0
+
+        # measured: fuel gauge
+        ba, bb = a.get("bat") or {}, b.get("bat") or {}
+        # the gauge's own status decides: a phone on a weak USB host port can be plugged and discharging
+        disch = (bb.get("status") or "").lower().startswith("discharg")
+        meas_mah = 0.0
+        if disch:
+            if ba.get("cc") is not None and bb.get("cc") is not None:
+                meas_mah = max(0.0, (ba["cc"] - bb["cc"]) / 1000.0)
+                w["meas"]["cc_mAh"] = (w["meas"]["cc_mAh"] or 0.0) + meas_mah
+            if ba.get("ua") is not None and bb.get("ua") is not None:
+                # awake part from the current readings; the suspended part from the profile
+                # (no reading exists inside suspend). Sign conventions differ: use magnitudes.
+                imah = (abs(ba["ua"]) + abs(bb["ua"])) / 2 / 1e3 * awake / 3600.0 + susp * prof.suspend_ma / 3600.0
+                w["meas"]["int_mAh"] += imah
+                if ba.get("cc") is None:
+                    meas_mah = imah
+            if ba.get("cap") is not None and bb.get("cap") is not None and ba["cap"] > bb["cap"]:
+                drop = ba["cap"] - bb["cap"]
+                w["meas"]["cap_drop"] += drop
+                w["scr"]["on_drop" if on_a else "off_drop"] += drop
+        scr_key = "on" if on_a else "off"
+        w["scr"][scr_key + "_s"] += dt if not on_a else awake
+        if on_a and susp:
+            w["scr"]["off_s"] += susp
+        w["scr"][scr_key + "_mAh"] += meas_mah
+
+
+def wakeup_snapshot(path):
+    out = {}
+    for d in glob.glob(path + "/wakeup*"):
+        name = rd(d + "/name")
+        if not name:
+            continue
+        v = [rdi(d + "/" + k) or 0 for k in ("wakeup_count", "active_count", "total_time_ms", "prevent_suspend_time_ms")]
+        o = out.get(name)
+        out[name] = v if o is None else [x + y for x, y in zip(o, v, strict=False)]
+    return out
+
+
+def suspend_stats():
+    out = {}
+    for k in ("success", "fail"):
+        v = rdi(P("/sys/power/suspend_stats/" + k))
+        if v is not None:
+            out[k] = v
+    return out
+
+
+def compact(w, c):
+    """Trim a window for storage: round, keep top apps and wakeups."""
+    r = dict(w)
+    r["t0"], r["t1"] = int(w["t0"]), int(w["t1"])
+    for k in ("awake_s", "susp_s", "plug_s", "self_cpu_s"):
+        r[k] = round(w[k], 2)
+    r["scr"] = {k: round(v, 3) if isinstance(v, float) else v for k, v in w["scr"].items()}
+    r["meas"] = {k: (round(v, 3) if isinstance(v, float) else v) for k, v in w["meas"].items()}
+    r["comp"] = {k: round(v, 4) for k, v in w["comp"].items() if v > 0}
+    r["comp_s"] = {k: round(v, 1) for k, v in w["comp_s"].items() if v > 0}
+    apps = sorted(w["apps"].items(), key=lambda kv: -kv[1][3])
+    n = int(c["APPS_PER_ROLLUP"])
+    keep = {k: [v[0], round(v[1], 2), round(v[2], 3), round(v[3], 4)] for k, v in apps[:n]}
+    if len(apps) > n:
+        o = [0.0, 0.0, 0.0]
+        for _k, v in apps[n:]:
+            o = [o[0] + v[1], o[1] + v[2], o[2] + v[3]]
+        keep["(other)"] = ["other", round(o[0], 2), round(o[1], 3), round(o[2], 4)]
+    r["apps"] = keep
+    wk = sorted(w["wake"].items(), key=lambda kv: (-kv[1][0], -kv[1][2]))
+    r["wake"] = {k: v for k, v in wk[: int(c["WAKEUPS_PER_ROLLUP"])] if any(v)}
+    return r
+
+
+# ---------------------------------------------------------------- daemon
+
+class Daemon:
+    def __init__(self, c):
+        self.c = c
+        self.prof, self.prof_path, self.prof_how = load_profile(c)
+        self.src = Sources(c)
+        self.acc = Accountant(self.prof, self.src)
+        self.flush_req = False
+        self.stop_req = False
+        self.last_disk = 0.0
+        self.boot_id = (rd(P("/proc/sys/kernel/random/boot_id")) or "")[:8]
+
+    def write_rollup(self, w):
+        sd = self.c["STATE_DIR"]
+        os.makedirs(sd, exist_ok=True)
+        path = os.path.join(sd, "rollups.jsonl")
+        try:
+            if os.path.getsize(path) >= int(self.c["ROLLUP_MAX_BYTES"]):
+                keep = int(self.c["ROLLUP_KEEP"])
+                for i in range(keep - 1, 0, -1):
+                    if os.path.exists("%s.%d" % (path, i)):
+                        os.replace("%s.%d" % (path, i), "%s.%d" % (path, i + 1))
+                os.replace(path, path + ".1")
+        except OSError:
+            pass
+        rec = compact(w, self.c)
+        rec["boot"] = self.boot_id
+        rec["profile"] = self.prof.name
+        line = json.dumps(rec, separators=(",", ":")) + "\n"
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+        try:
+            os.write(fd, line.encode())
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        self.last_disk = time.monotonic()
+
+    def write_live(self, w, snap):
+        rd_ = self.c["RUN_DIR"]
+        try:
+            os.makedirs(rd_, exist_ok=True)
+            live = {"window": compact(w, self.c), "pid": os.getpid(), "version": VERSION,
+                    "profile": {"name": self.prof.name, "path": self.prof_path, "how": self.prof_how},
+                    "updated": int(snap["wall"]), "boot": self.boot_id,
+                    "self_cpu_total_s": round(sum(os.times()[:2]), 2),
+                    "uptime_mono_s": round(snap["mono"], 1), "started_mono_s": round(self.started, 1)}
+            tmp = os.path.join(rd_, ".current.json.tmp")
+            with open(tmp, "w") as f:
+                json.dump(live, f, separators=(",", ":"))
+            os.chmod(tmp, 0o644)
+            os.replace(tmp, os.path.join(rd_, "current.json"))
+        except OSError as e:
+            print("omamobile-battery: cannot write %s: %s" % (rd_, e), file=sys.stderr)
+
+    def run(self, max_samples=None, sleep=time.sleep):
+        signal.signal(signal.SIGUSR1, lambda *_: setattr(self, "flush_req", True))
+        signal.signal(signal.SIGTERM, lambda *_: setattr(self, "stop_req", True))
+        signal.signal(signal.SIGINT, lambda *_: setattr(self, "stop_req", True))
+        self.started = clocks()[1]
+        prev = snapshot(self.src)
+        self.acc.gpu.discover(prev["procs"].keys(), full=True)
+        gprev = self.acc.gpu.read()
+        w = new_window(prev["wall"])
+        wake_prev, susp_prev = wakeup_snapshot(self.src.wakeup), suspend_stats()
+        cpu0 = sum(os.times()[:2])
+        last_roll = prev["mono"]
+        last_plug = prev.get("plug")
+        if self.prof_path is None:
+            print("omamobile-battery: no power profile found; energy estimates are 0", file=sys.stderr)
+        n = 0
+        while True:
+            on = prev.get("screen")
+            interval = float(self.c["SAMPLE_INTERVAL"] if on else self.c["SAMPLE_INTERVAL_SCREEN_OFF"])
+            slept = 0.0
+            while slept < interval and not (self.flush_req or self.stop_req):
+                step = min(5.0, interval - slept)
+                sleep(step)
+                slept += step
+            cur = snapshot(self.src)
+            live = set(cur["procs"])
+            self.acc.gpu.discover(live)
+            gcur = self.acc.gpu.read()
+            self.acc.interval(prev, cur, w, gprev, gcur)
+            plug = cur.get("plug")
+            event = None
+            if plug != last_plug:
+                bat = cur.get("bat") or {}
+                event = ["plug" if plug else "unplug", int(cur["wall"]), bat.get("cap")]
+                last_plug = plug
+            if (cur.get("bat") or {}).get("status") == "Full" and not any(e[0] == "full" for e in w["events"]):
+                w["events"].append(["full", int(cur["wall"]), 100])
+            roll = (cur["mono"] - last_roll >= float(self.c["ROLLUP_INTERVAL"]) or event or self.stop_req
+                    or (self.flush_req and time.monotonic() - self.last_disk >= float(self.c["SUSPEND_FLUSH_MIN_GAP"]))
+                    or (self.flush_req and self.flush_force))
+            if roll:
+                wk, ss = wakeup_snapshot(self.src.wakeup), suspend_stats()
+                for name, v in wk.items():
+                    o = wake_prev.get(name, [0, 0, 0, 0])
+                    dv = [max(0, x - y) for x, y in zip(v, o, strict=False)]
+                    if any(dv):
+                        w["wake"][name] = dv
+                w["susp"] = {k: v - susp_prev.get(k, 0) for k, v in ss.items()}
+                wake_prev, susp_prev = wk, ss
+                c1 = sum(os.times()[:2])
+                w["self_cpu_s"] = c1 - cpu0
+                cpu0 = c1
+                if event:
+                    w["events"].append(event)
+                try:
+                    self.write_rollup(w)
+                except OSError as e:
+                    print("omamobile-battery: cannot write rollup: %s" % e, file=sys.stderr)
+                w = new_window(cur["wall"])
+                last_roll = cur["mono"]
+                self.labeler_maintenance(live)
+            self.flush_req = False
+            self.flush_force = False
+            self.write_live(w, cur)
+            prev, gprev = cur, gcur
+            n += 1
+            if self.stop_req or (max_samples is not None and n >= max_samples):
+                if not roll and (self.stop_req or max_samples is not None):
+                    w["self_cpu_s"] = sum(os.times()[:2]) - cpu0
+                    if w["awake_s"] + w["susp_s"] > 0:
+                        try:
+                            self.write_rollup(w)
+                        except OSError:
+                            pass
+                return 0
+
+    flush_force = False
+
+    def labeler_maintenance(self, live):
+        self.acc.labeler.prune(live)
+        self.acc.gpu.prune(live)
+        self.acc.gpu.discover(live, full=True)
+        self.acc.labeler.refresh_hyprland()
+
+
+# ---------------------------------------------------------------- reading data back
+
+def load_rollups(c, since_ts=0):
+    sd = c["STATE_DIR"]
+    paths = sorted(glob.glob(os.path.join(sd, "rollups.jsonl.*")), key=lambda p: -int(p.rsplit(".", 1)[1]))
+    paths.append(os.path.join(sd, "rollups.jsonl"))
+    rows = []
+    for p in paths:
+        try:
+            with open(p) as f:
+                for line in f:
+                    try:
+                        r = json.loads(line)
+                    except ValueError:
+                        continue
+                    if r.get("t1", 0) >= since_ts:
+                        rows.append(r)
+        except OSError:
+            pass
+    live = None
+    try:
+        with open(os.path.join(c["RUN_DIR"], "current.json")) as f:
+            live = json.load(f)
+        lw = live.get("window")
+        if lw and lw.get("t1", 0) >= since_ts and (lw["awake_s"] + lw["susp_s"]) > 0:
+            rows.append(lw)
+    except (OSError, ValueError):
+        pass
+    rows.sort(key=lambda r: r.get("t0", 0))
+    return rows, live
+
+
+def find_since(rows, mode):
+    """Start time for --since full|unplug|boot (None = all)."""
+    if mode == "boot":
+        cur = rows[-1].get("boot") if rows else None
+        first = [r["t0"] for r in rows if r.get("boot") == cur]
+        return min(first) if first else None
+    want_full = mode == "full"
+    for r in reversed(rows):
+        for ev in reversed(r.get("events", [])):
+            if ev[0] == "unplug" and (not want_full or (ev[2] or 0) >= 90):
+                return ev[1]
+    return None
+
+
+def merge(rows):
+    tot = new_window(rows[0]["t0"] if rows else 0)
+    tot["t1"] = rows[-1]["t1"] if rows else 0
+    tot["meas"]["cc_mAh"] = None
+    for r in rows:
+        for k in ("awake_s", "susp_s", "plug_s", "self_cpu_s"):
+            tot[k] += r.get(k, 0)
+        for k, v in r.get("scr", {}).items():
+            tot["scr"][k] = tot["scr"].get(k, 0) + v
+        m = r.get("meas", {})
+        tot["meas"]["int_mAh"] += m.get("int_mAh", 0)
+        tot["meas"]["cap_drop"] += m.get("cap_drop", 0)
+        if m.get("cc_mAh") is not None:
+            tot["meas"]["cc_mAh"] = (tot["meas"]["cc_mAh"] or 0) + m["cc_mAh"]
+        for k, v in r.get("comp", {}).items():
+            add(tot["comp"], k, v)
+        for k, v in r.get("comp_s", {}).items():
+            add(tot["comp_s"], k, v)
+        for k, v in r.get("apps", {}).items():
+            e = tot["apps"].setdefault(k, [v[0], 0.0, 0.0, 0.0])
+            for i in (1, 2, 3):
+                e[i] += v[i]
+        for k, v in r.get("wake", {}).items():
+            e = tot["wake"].setdefault(k, [0, 0, 0, 0])
+            for i in range(4):
+                e[i] += v[i]
+        for k, v in r.get("susp", {}).items():
+            tot["susp"][k] = tot["susp"].get(k, 0) + v
+        tot["events"] += r.get("events", [])
+    return tot
+
+
+def battery_now(c):
+    src = Sources(c)
+    b = src.battery
+    if not b:
+        return None
+    ua = rdi(b + "/current_now")
+    st = rd(b + "/status")
+    on, bright = screen_state(src)
+    return {"capacity": rdi(b + "/capacity"), "status": st,
+            "current_mA": None if ua is None else round(ua / 1000.0, 1),
+            "voltage_V": None if rdi(b + "/voltage_now") is None else round(rdi(b + "/voltage_now") / 1e6, 3),
+            "temp_C": None if rdi(b + "/temp") is None else rdi(b + "/temp") / 10.0,
+            "plugged": any(rd(d + "/online") == "1" for d in src.chargers),
+            "screen_on": on, "brightness": round(bright, 3)}
+
+
+def report(c, hours=None, since=None, top=10):
+    prof, ppath, how = load_profile(c)
+    rows, live = load_rollups(c)
+    start = 0
+    label = "all data"
+    if since:
+        s = find_since(rows, since)
+        if s is not None:
+            start, label = s, {"full": "since last full charge", "unplug": "since unplugged", "boot": "since boot"}[since]
+        else:
+            label = "all data (no '%s' marker yet)" % since
+    elif hours:
+        start, label = (clocks()[0] - hours * 3600), "last %g h" % hours
+    rows = [r for r in rows if r.get("t1", 0) > start]
+    tot = merge(rows)
+    cap_mah = prof.capacity() or None
+    est = sum(tot["comp"].values())
+    meas = tot["meas"]
+    if meas["cc_mAh"] is not None:
+        measured, mhow = meas["cc_mAh"], "charge counter"
+    elif cap_mah and meas["cap_drop"] >= 3:
+        measured, mhow = meas["cap_drop"] / 100.0 * cap_mah, "capacity %% x %d mAh" % cap_mah
+    else:
+        measured, mhow = meas["int_mAh"], "current_now integrated (suspend from profile)"
+    base = measured if measured and measured >= est else est
+    sc = tot["scr"]
+
+    def rate(drop, secs):
+        return round(drop / (secs / 3600.0), 2) if secs >= 1800 else None
+
+    def mrate(mah, secs):
+        return round(mah / (secs / 3600.0), 1) if secs >= 600 else None
+    comps = [{"id": k, "label": COMPONENT_LABELS.get(k, k), "mAh": round(v, 2),
+              "pct": round(100.0 * v / base, 1) if base else 0.0, "active_s": round(tot["comp_s"].get(k, 0), 0)}
+             for k, v in sorted(tot["comp"].items(), key=lambda kv: -kv[1]) if v >= 0.005]
+    apps = [{"id": k, "label": k, "kind": v[0], "mAh": round(v[3], 2), "pct": round(100.0 * v[3] / base, 1) if base else 0.0,
+             "cpu_s": round(v[1], 1), "gpu_s": round(v[2], 1)}
+            for k, v in sorted(tot["apps"].items(), key=lambda kv: -kv[1][3])][:top]
+    wakes = [{"name": k, "wakeups": v[0], "activations": v[1], "active_s": round(v[2] / 1000.0, 1),
+              "prevent_suspend_s": round(v[3] / 1000.0, 1)}
+             for k, v in sorted(tot["wake"].items(), key=lambda kv: (-kv[1][0], -kv[1][2]))][:top]
+    sessions = []
+    for ev in tot["events"]:
+        sessions.append({"event": ev[0], "time": ev[1], "capacity": ev[2]})
+    span = max(0.0, tot["t1"] - tot["t0"])
+    out = {
+        "schema": SCHEMA, "version": VERSION, "generated": int(clocks()[0]),
+        "window": {"label": label, "from": int(tot["t0"]), "to": int(tot["t1"]), "hours": round(span / 3600.0, 2),
+                   "rollups": len(rows)},
+        "battery": {"now": battery_now(c), "capacity_mAh": cap_mah},
+        "drain": {
+            "measured_mAh": round(measured, 1), "measured_how": mhow, "estimated_mAh": round(est, 1),
+            "unaccounted_mAh": round(measured - est, 1) if measured else None,
+            "capacity_drop_pct": meas["cap_drop"],
+            "pct_per_h": {"screen_on": rate(sc.get("on_drop", 0), sc.get("on_s", 0)),
+                          "screen_off": rate(sc.get("off_drop", 0), sc.get("off_s", 0)),
+                          "all": rate(meas["cap_drop"], sc.get("on_s", 0) + sc.get("off_s", 0))},
+            "mA_avg": {"screen_on": mrate(sc.get("on_mAh", 0), sc.get("on_s", 0)),
+                       "screen_off": mrate(sc.get("off_mAh", 0), sc.get("off_s", 0))},
+            "screen_on_s": round(sc.get("on_s", 0)), "screen_off_s": round(sc.get("off_s", 0)),
+            "awake_s": round(tot["awake_s"]), "suspended_s": round(tot["susp_s"]), "plugged_s": round(tot["plug_s"]),
+            "avg_brightness": round(sc.get("bright_s", 0) / sc["on_s"], 2) if sc.get("on_s") else None},
+        "components": comps, "apps": apps, "wakeups": wakes,
+        "suspend": tot["susp"], "events": sessions,
+        "profile": {"name": prof.name, "path": ppath, "how": how},
+        "collector": {"self_cpu_s": round(tot["self_cpu_s"], 2),
+                      "cpu_pct": round(100.0 * tot["self_cpu_s"] / span, 3) if span else None,
+                      "running": bool(live and os.path.exists(P("/proc/%s" % live.get("pid"))))},
+    }
+    return out
+
+
+# ---------------------------------------------------------------- text output
+
+def fmt_d(sec):
+    sec = int(sec or 0)
+    return "%dh%02dm" % (sec // 3600, sec % 3600 // 60)
+
+
+def bar(pct, width=20):
+    n = int(round(width * min(100.0, max(0.0, pct)) / 100.0))
+    return "#" * n + "." * (width - n)
+
+
+def print_now(n):
+    if not n:
+        print("no battery power_supply")
+        return
+    s = "%s%% %s" % (n["capacity"], n["status"])
+    if n["voltage_V"] is not None:
+        s += ", %.2f V" % n["voltage_V"]
+    if n["current_mA"] is not None:
+        s += ", %+d mA" % n["current_mA"]
+    if n["temp_C"] is not None:
+        s += ", %.1f C" % n["temp_C"]
+    print(s + ", screen %s%s" % ("on" if n["screen_on"] else "off", ", plugged in" if n["plugged"] else ""))
+
+
+def print_report(r, parts=("head", "components", "apps", "wakeups")):
+    d = r["drain"]
+    if "head" in parts:
+        print_now(r["battery"]["now"])
+        w = r["window"]
+        print("window: %s (%s, %d rollups); profile %s" % (w["label"], fmt_d(w["hours"] * 3600), w["rollups"], r["profile"]["name"]))
+        if not w["rollups"]:
+            print("no data yet: is omamobile-battery-stats.service running? ('omamobile-battery status')")
+            return
+        print("screen on %s, off %s; awake %s, suspended %s; plugged %s" % (
+            fmt_d(d["screen_on_s"]), fmt_d(d["screen_off_s"]), fmt_d(d["awake_s"]), fmt_d(d["suspended_s"]), fmt_d(d["plugged_s"])))
+        f = lambda v, u: "n/a" if v is None else "%s %s" % (v, u)  # noqa: E731
+        print("drain: screen on %s (%s avg), screen off %s (%s avg), overall %s" % (
+            f(d["pct_per_h"]["screen_on"], "%/h"), f(d["mA_avg"]["screen_on"], "mA"),
+            f(d["pct_per_h"]["screen_off"], "%/h"), f(d["mA_avg"]["screen_off"], "mA"), f(d["pct_per_h"]["all"], "%/h")))
+        print("energy: measured %.0f mAh (%s), estimated %.0f mAh, unaccounted %s" % (
+            d["measured_mAh"], d["measured_how"], d["estimated_mAh"],
+            "n/a" if d["unaccounted_mAh"] is None else "%.0f mAh" % d["unaccounted_mAh"]))
+    if "components" in parts:
+        print("\nby component:")
+        for c in r["components"]:
+            print("  %-38s %7.1f mAh %5.1f%%  %s  %s" % (c["label"], c["mAh"], c["pct"], bar(c["pct"]), fmt_d(c["active_s"])))
+    if "apps" in parts:
+        print("\nby app / process group:")
+        for a in r["apps"]:
+            print("  %-38s %7.1f mAh %5.1f%%  cpu %7.1fs  gpu %6.1fs  [%s]" % (
+                a["label"][:38], a["mAh"], a["pct"], a["cpu_s"], a["gpu_s"], a["kind"]))
+    if "wakeups" in parts:
+        print("\nwakeup sources (kernel wakelocks):")
+        if r["suspend"]:
+            print("  suspend entries: %s ok, %s failed" % (r["suspend"].get("success", "?"), r["suspend"].get("fail", "?")))
+        for wk in r["wakeups"]:
+            print("  %-40s %6d wakeups %6d activations %8.1fs held" % (wk["name"][:40], wk["wakeups"], wk["activations"], wk["active_s"]))
+
+
+def print_sessions(r):
+    evs = r["events"]
+    if not evs:
+        print("no plug/unplug events in this window")
+    for e in evs:
+        print("%-7s %s  %s%%" % (e["event"], time.strftime("%m-%d %H:%M", time.localtime(e["time"])), e["capacity"]))
+
+
+def cmd_status(c):
+    prof, ppath, how = load_profile(c)
+    rows, live = load_rollups(c)
+    print("omamobile-battery %s; profile %s (%s, %s)" % (VERSION, prof.name, ppath, how))
+    print("state: %s (%d rollups)" % (c["STATE_DIR"], len([r for r in rows if r is not (live or {}).get("window")])))
+    if live:
+        up = live["uptime_mono_s"] - live["started_mono_s"]
+        running = os.path.exists(P("/proc/%s" % live.get("pid")))
+        pct = 100.0 * live["self_cpu_total_s"] / up if up > 0 else 0
+        print("daemon pid %s %s; its CPU: %.2f s over %s awake = %.3f%% of one core" % (
+            live["pid"], "running" if running else "NOT running", live["self_cpu_total_s"], fmt_d(up), pct))
+    else:
+        print("daemon: no live state in %s (service not running?)" % c["RUN_DIR"])
+    return 0
+
+
+def cmd_profile(c, args):
+    if not args or args[0] == "show":
+        prof, ppath, how = load_profile(c)
+        print("profile: %s\nfile: %s (%s)\nsource: %s" % (prof.name, ppath, how, json.dumps(prof.data.get("source"))))
+        print("clusters: " + "; ".join("%d cores %d-%d MHz %.1f-%.1f mA" % (
+            cl["cores"], (cl["speeds"] or [0])[0] / 1000, (cl["speeds"] or [0])[-1] / 1000,
+            (cl["power"] or [0])[0], (cl["power"] or [0])[-1]) for cl in prof.clusters))
+        print("suspend %.1f mA, awake %.1f mA, screen %.0f + %.0f x brightness mA, battery %s mAh" % (
+            prof.suspend_ma, prof.awake_ma, prof.get("screen.on"), prof.get("screen.full"), prof.capacity()))
+        return 0
+    if args[0] != "extract":
+        print(__doc__)
+        return 2
+    import tempfile
+    apks, out, name, comp, image_dir, device = [], None, None, [], None, False
+    i = 1
+    while i < len(args):
+        a = args[i]
+        if a == "--apk":
+            i += 1
+            while i < len(args) and not args[i].startswith("--"):
+                apks.append(args[i])
+                i += 1
+            continue
+        if a == "--image-dir":
+            image_dir = args[i + 1]
+            i += 2
+        elif a == "--device":
+            device = True
+            i += 1
+        elif a in ("-o", "--out"):
+            out = args[i + 1]
+            i += 2
+        elif a == "--name":
+            name = args[i + 1]
+            i += 2
+        elif a == "--compatible":
+            comp.append(args[i + 1])
+            i += 2
+        else:
+            print("unknown option %s" % a, file=sys.stderr)
+            return 2
+    with tempfile.TemporaryDirectory(prefix="omb-pp-") as tmp:
+        how = "apk"
+        if image_dir:
+            imgs = [os.path.join(image_dir, n + ".img") for n in ("system", "system_ext", "product", "vendor", "odm")
+                    if os.path.exists(os.path.join(image_dir, n + ".img"))]
+            apks += apks_from_ext4(imgs, tmp)
+            how = "image-dir " + os.path.basename(os.path.abspath(image_dir))
+        if device:
+            if os.geteuid() != 0:
+                print("profile extract --device reads block devices: run with sudo (read-only)", file=sys.stderr)
+                return 1
+            apks += extract_from_device(tmp)
+            how = "device slot a (read-only)"
+            comp = comp or dt_compatible()[:1]
+        prof = profile_from_apks(apks)
+        if not prof:
+            print("no power_profile.xml found in %d apk(s)" % len(apks), file=sys.stderr)
+            return 1
+    res = to_omamobile_profile(prof, name or (comp[0] if comp else "extracted"), comp, how)
+    text = json.dumps(res, indent=1) + "\n"
+    if out:
+        with open(out, "w") as f:
+            f.write(text)
+        print("wrote %s (%d items, %d arrays; from %s)" % (out, len(res["items"]), len(res["arrays"]), res["source"]["apk"]))
+    else:
+        sys.stdout.write(text)
+    return 0
+
+
+def cmd_flush(c):
+    try:
+        with open(os.path.join(c["RUN_DIR"], "current.json")) as f:
+            pid = json.load(f)["pid"]
+        os.kill(int(pid), signal.SIGUSR1)
+        print("asked pid %s to write its window" % pid)
+        return 0
+    except (OSError, ValueError, KeyError) as e:
+        print("cannot signal the daemon: %s (run with sudo?)" % e, file=sys.stderr)
+        return 1
+
+
+def main(argv):
+    c = conf()
+    cmd = argv[0] if argv and not argv[0].startswith("-") else "summary"
+    rest = argv[1:] if argv and not argv[0].startswith("-") else argv
+    if cmd == "profile":
+        return cmd_profile(c, rest)
+    hours, since, top, js = None, None, 10, False
+    i = 0
+    while i < len(rest):
+        a = rest[i]
+        if a in ("-H", "--hours") and i + 1 < len(rest):
+            hours = float(rest[i + 1])
+            i += 2
+        elif a == "--since" and i + 1 < len(rest) and rest[i + 1] in ("full", "unplug", "boot"):
+            since = rest[i + 1]
+            i += 2
+        elif a == "-n" and i + 1 < len(rest):
+            top = int(rest[i + 1])
+            i += 2
+        elif a == "--json":
+            js = True
+            i += 1
+        elif a == "--force":
+            i += 1
+        else:
+            print(__doc__)
+            return 2
+    if cmd == "daemon":
+        d = Daemon(c)
+        return d.run()
+    if cmd == "flush":
+        return cmd_flush(c)
+    if cmd == "status":
+        return cmd_status(c)
+    if cmd == "now":
+        n = battery_now(c)
+        if js:
+            print(json.dumps(n))
+        else:
+            print_now(n)
+        return 0 if n else 1
+    if cmd == "sample":
+        src = Sources(c)
+        a = snapshot(src)
+        time.sleep(1)
+        b = snapshot(src)
+        w = new_window(a["wall"])
+        prof = load_profile(c)[0]
+        Accountant(prof, src).interval(a, b, w, {}, {})
+        print(json.dumps(compact(w, c)))
+        return 0
+    if cmd in ("summary", "apps", "procs", "components", "wakeups", "sessions"):
+        if since is None and hours is None:
+            since = "full" if cmd == "summary" else None
+            hours = None if since else 24.0
+        r = report(c, hours=hours, since=since, top=top if cmd != "summary" or top != 10 else 10)
+        if js:
+            print(json.dumps(r, indent=1))
+            return 0
+        parts = {"summary": ("head", "components", "apps", "wakeups"), "apps": ("head", "apps"),
+                 "procs": ("head", "apps"), "components": ("head", "components"), "wakeups": ("head", "wakeups")}
+        if cmd == "sessions":
+            print_sessions(r)
+        else:
+            print_report(r, parts[cmd])
+        return 0
+    print(__doc__)
+    return 2
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except BrokenPipeError:
+        sys.exit(0)

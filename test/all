@@ -1,0 +1,64 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# Offline tests for omamobile-battery-stats (run by check(); any architecture):
+# scripts parse, SPDX headers, shellcheck/ruff when available, the staged layout and
+# unit wiring, then test/offline.py against a fake phone (/proc, /sys, clocks, APKs, super).
+set -euo pipefail
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
+fail() { printf 'not ok - %s\n' "$1" >&2; exit 1; }
+pass() { printf 'ok - %s\n' "$1"; }
+tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+
+bash -n install || fail "install parses"
+bash -n test/all || fail "test/all parses"
+sh -n vendor/systemd/system-sleep/omamobile-battery-stats || fail "sleep hook parses"
+python3 -c 'import ast,sys; [ast.parse(open(f).read(), f) for f in sys.argv[1:]]' bin/omamobile-battery test/offline.py test/measure \
+  || fail "python parses"
+for f in bin/omamobile-battery install test/all test/offline.py test/measure etc/battery-stats.conf PKGBUILD \
+         vendor/systemd/system/*.service vendor/systemd/system-sleep/omamobile-battery-stats omamobile-battery-stats.install; do
+  grep -c 'SPDX-License-Identifier: MIT' "$f" >/dev/null || fail "$f has no SPDX header"
+done
+for f in share/profiles/*.json; do
+  python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["items"] and d["source"], sys.argv[1]' "$f" || fail "$f is a valid profile"
+done
+pass "scripts parse, SPDX headers, profiles are valid JSON"
+if command -v shellcheck >/dev/null; then
+  shellcheck -s bash install test/all omamobile-battery-stats.install || fail "shellcheck"
+  shellcheck -s sh vendor/systemd/system-sleep/omamobile-battery-stats || fail "shellcheck sleep hook"
+  pass "shellcheck"
+fi
+if command -v ruff >/dev/null; then
+  ruff check --quiet --isolated --line-length 140 --select E,F,W,B bin/omamobile-battery test/offline.py test/measure || fail "ruff"
+  pass "ruff"
+fi
+
+grep -c '\.\./\.\.' install >/dev/null && fail "install reaches outside the package directory"
+./install "$tmp/root"
+r=$tmp/root
+for f in usr/bin/omamobile-battery usr/share/omamobile-battery-stats/version \
+         "usr/share/omamobile-battery-stats/profiles/oneplus,hotdogb.json" "usr/share/omamobile-battery-stats/profiles/oneplus,guacamoleb.json" \
+         usr/share/omamobile-battery-stats/profiles/default.json usr/lib/systemd/system/omamobile-battery-stats.service \
+         usr/lib/systemd/system-sleep/omamobile-battery-stats etc/omamobile/battery-stats.conf \
+         usr/share/doc/omamobile-battery-stats/README.md usr/share/licenses/omamobile-battery-stats/LICENSE; do
+  [[ -f $r/$f ]] || fail "install stages $f"
+done
+[[ -x $r/usr/bin/omamobile-battery && -x $r/usr/lib/systemd/system-sleep/omamobile-battery-stats ]] || fail "executables"
+[[ $(readlink "$r/usr/bin/mobile-os-battery") == omamobile-battery ]] || fail "mobile-os-battery alias"
+[[ -L $r/usr/lib/systemd/system/multi-user.target.wants/omamobile-battery-stats.service ]] || fail "unit enabled"
+[[ -f $r/usr/lib/systemd/system/multi-user.target.wants/$(readlink "$r/usr/lib/systemd/system/multi-user.target.wants/omamobile-battery-stats.service") ]] \
+  || fail "wants link resolves"
+grep -c '^ExecStart=/usr/bin/omamobile-battery daemon$' "$r/usr/lib/systemd/system/omamobile-battery-stats.service" >/dev/null || fail "unit runs the daemon"
+grep -c '^StateDirectory=mobile-os/battery-stats$' "$r/usr/lib/systemd/system/omamobile-battery-stats.service" >/dev/null || fail "unit owns its state dir"
+pass "install stages the layout"
+if command -v systemd-analyze >/dev/null; then
+  out=$(SYSTEMD_LOG_LEVEL=err systemd-analyze verify --root="$r" --man=no "$r/usr/lib/systemd/system/omamobile-battery-stats.service" 2>&1 \
+    | grep -v -E 'is not executable|not found|Unit .* not found' || true)
+  [[ -z $out ]] || fail "systemd-analyze verify: $out"
+  pass "systemd-analyze verify"
+fi
+# the daemon never touches block devices or modem storage; only 'profile extract' reads (never writes) partitions
+grep -n -E 'modemst|fsg|persist|rmtfs' bin/omamobile-battery && fail "no modem storage"
+grep -n -E "open\([^)]*(by-partlabel|super)[^)]*['\"](w|a|r\+)" bin/omamobile-battery && fail "partitions opened for writing"
+pass "no modem storage, partitions read-only"
+
+python3 -I test/offline.py "$r"

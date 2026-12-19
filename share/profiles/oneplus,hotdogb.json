@@ -1,0 +1,189 @@
+{
+ "name": "OnePlus 7T (hotdogb), OxygenOS 11 stock",
+ "compatible": [
+  "oneplus,hotdogb"
+ ],
+ "units": "mA (Android power_profile.xml)",
+ "source": {
+  "apk": "odm__overlay_OdmOverlay-framework-res.apk",
+  "overlay_priority": 1004,
+  "candidates": [
+   [
+    "system__system_framework_framework-res.apk",
+    -1
+   ],
+   [
+    "vendor__overlay_FrameworksResTarget.apk",
+    500
+   ],
+   [
+    "system_ext__overlay_CommonOverlay-framework-res.apk",
+    1003
+   ],
+   [
+    "odm__overlay_OdmOverlay-framework-res.apk",
+    1004
+   ]
+  ],
+  "how": "image-dir img",
+  "added": "omamobile.* keys are not in the stock file. omamobile.gpu.active is an ESTIMATE (Adreno 640 at its top devfreq step, ~1.7 W at 3.85 V, scaled linearly with frequency), not a measurement: validate with 'omamobile-battery' unaccounted vs fuel gauge under a GPU load (docs in README).",
+  "partition": "odm_a /overlay/OdmOverlay-framework-res.apk (static RRO, priority 1004, targets android)"
+ },
+ "items": {
+  "none": 0,
+  "screen.on": 85,
+  "screen.full": 205,
+  "bluetooth.active": 50,
+  "bluetooth.on": 2,
+  "wifi.on": 8,
+  "wifi.active": 135,
+  "wifi.scan": 166,
+  "dsp.audio": 37,
+  "dsp.video": 82,
+  "camera.flashlight": 118,
+  "camera.avg": 547,
+  "radio.active": 103,
+  "radio.scanning": 1,
+  "gps.on": 32,
+  "cpu.idle": 5,
+  "cpu.awake": 8,
+  "battery.capacity": 3800,
+  "omamobile.gpu.active": 450
+ },
+ "arrays": {
+  "radio.on": [
+   3,
+   2
+  ],
+  "cpu.clusters.cores": [
+   4,
+   3,
+   1
+  ],
+  "cpu.core_speeds.cluster0": [
+   576000,
+   672000,
+   768000,
+   844800,
+   940800,
+   1036800,
+   1113600,
+   1209600,
+   1305600,
+   1382400,
+   1478400,
+   1555200,
+   1632000,
+   1708800,
+   1785600
+  ],
+  "cpu.core_speeds.cluster1": [
+   710400,
+   825600,
+   940800,
+   1056000,
+   1171200,
+   1286400,
+   1401600,
+   1497600,
+   1612800,
+   1708800,
+   1804800,
+   1920000,
+   2016000,
+   2131200,
+   2227200,
+   2323200,
+   2419200
+  ],
+  "cpu.core_speeds.cluster2": [
+   825600,
+   940800,
+   1056000,
+   1171200,
+   1286400,
+   1401600,
+   1497600,
+   1612800,
+   1708800,
+   1804800,
+   1920000,
+   2016000,
+   2131200,
+   2227200,
+   2323200,
+   2419200,
+   2534400,
+   2649600,
+   2745600,
+   2841600,
+   2956800
+  ],
+  "cpu.core_power.cluster0": [
+   28.38,
+   28.82,
+   30.27,
+   31.52,
+   33.79,
+   35.34,
+   36.74,
+   38.65,
+   41.1,
+   44.3,
+   45.86,
+   47.47,
+   49.83,
+   52.25,
+   54.84
+  ],
+  "cpu.core_power.cluster1": [
+   57.67,
+   67.5,
+   76.55,
+   86.85,
+   98.6,
+   109.64,
+   122,
+   134.34,
+   149.02,
+   164.89,
+   181.58,
+   197.79,
+   232.86,
+   257.04,
+   287.52,
+   311.9,
+   351.35
+  ],
+  "cpu.core_power.cluster2": [
+   166.02,
+   180.82,
+   196.68,
+   213.66,
+   230.92,
+   247.99,
+   261.27,
+   278.75,
+   292.43,
+   308.48,
+   326.26,
+   353.15,
+   370.23,
+   384.67,
+   399.22,
+   417.4,
+   433.43,
+   450.99,
+   467.03,
+   504.67,
+   540.04
+  ],
+  "wifi.batchedscan": [
+   0.0002,
+   0.002,
+   0.02,
+   0.2,
+   2
+  ]
+ }
+}

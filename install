@@ -1,0 +1,27 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# Stage omamobile-battery-stats into DESTDIR. Enables its unit through a vendor wants
+# link; changes nothing on the running system by itself.
+#   ./install DESTDIR
+set -euo pipefail
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
+destination=${1:?Usage: ./install DESTDIR}
+[[ $destination == /* && $destination != "/" ]] || { echo "Use an absolute staging directory" >&2; exit 1; }
+install -Dm755 bin/omamobile-battery "$destination/usr/bin/omamobile-battery"
+# compatibility with the mobile-os-battery subcommands (now, summary, sessions, procs, sample)
+ln -sfn omamobile-battery "$destination/usr/bin/mobile-os-battery"
+for file in share/profiles/*.json; do
+  install -Dm644 "$file" "$destination/usr/share/omamobile-battery-stats/profiles/${file##*/}"
+done
+install -Dm644 version "$destination/usr/share/omamobile-battery-stats/version"
+install -Dm644 vendor/systemd/system/omamobile-battery-stats.service \
+  "$destination/usr/lib/systemd/system/omamobile-battery-stats.service"
+install -d "$destination/usr/lib/systemd/system/multi-user.target.wants"
+ln -sfn ../omamobile-battery-stats.service \
+  "$destination/usr/lib/systemd/system/multi-user.target.wants/omamobile-battery-stats.service"
+install -Dm755 vendor/systemd/system-sleep/omamobile-battery-stats \
+  "$destination/usr/lib/systemd/system-sleep/omamobile-battery-stats"
+install -Dm644 etc/battery-stats.conf "$destination/etc/omamobile/battery-stats.conf"
+install -d "$destination/usr/lib/omamobile/battery-stats.d"
+install -Dm644 README.md "$destination/usr/share/doc/omamobile-battery-stats/README.md"
+install -Dm644 LICENSE "$destination/usr/share/licenses/omamobile-battery-stats/LICENSE"

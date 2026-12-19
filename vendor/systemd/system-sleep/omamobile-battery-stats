@@ -1,0 +1,7 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Before suspend, ask the battery stats daemon to write its RAM window (the daemon rate-limits
+# this to one disk write per SUSPEND_FLUSH_MIN_GAP seconds, so frequent suspends stay cheap).
+[ "$1" = pre ] || exit 0
+systemctl kill --kill-whom=main --signal=SIGUSR1 omamobile-battery-stats.service >/dev/null 2>&1 || true
+exit 0

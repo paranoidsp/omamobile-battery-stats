@@ -1,0 +1,31 @@
+{
+ "name": "generic phone (no device profile)",
+ "compatible": [],
+ "units": "mA",
+ "source": {
+  "how": "hand-written fallback: AOSP power_profile.xml documentation ranges for a 2019-2021 phone; every number is a rough guess. Ship or extract a device profile instead ('omamobile-battery profile extract --device')."
+ },
+ "items": {
+  "screen.on": 90,
+  "screen.full": 250,
+  "cpu.suspend": 6,
+  "cpu.idle": 10,
+  "cpu.active": 20,
+  "wifi.on": 3,
+  "wifi.active": 120,
+  "bluetooth.on": 2,
+  "radio.active": 150,
+  "gps.on": 40,
+  "dsp.audio": 40,
+  "camera.flashlight": 150,
+  "battery.capacity": 3500,
+  "omamobile.cpu.default_core_ma": 120,
+  "omamobile.gpu.active": 400
+ },
+ "arrays": {
+  "radio.on": [
+   4,
+   3
+  ]
+ }
+}

@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: MIT
+# The unit is enabled by the package's wants link; start it now so data starts with this boot.
+post_install() {
+  systemctl daemon-reload >/dev/null 2>&1 || true
+  systemctl start omamobile-battery-stats.service >/dev/null 2>&1 || true
+  echo "==> battery stats: 'omamobile-battery' (summary), 'omamobile-battery profile' (power profile in use)"
+}
+
+post_upgrade() {
+  systemctl daemon-reload >/dev/null 2>&1 || true
+  systemctl try-restart omamobile-battery-stats.service >/dev/null 2>&1 || true
+}
+
+pre_remove() {
+  systemctl stop omamobile-battery-stats.service >/dev/null 2>&1 || true
+}

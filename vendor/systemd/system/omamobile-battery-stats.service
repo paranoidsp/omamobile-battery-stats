@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: MIT
+[Unit]
+Description=Battery usage stats (omamobile-battery: per-app and per-component energy, RAM-first)
+Documentation=file:///usr/share/doc/omamobile-battery-stats/README.md
+
+[Service]
+ExecStart=/usr/bin/omamobile-battery daemon
+# SIGTERM makes the daemon write its RAM window before it exits.
+KillSignal=SIGTERM
+TimeoutStopSec=10
+StateDirectory=mobile-os/battery-stats
+StateDirectoryMode=0755
+RuntimeDirectory=omamobile-battery-stats
+RuntimeDirectoryMode=0755
+Restart=on-failure
+RestartSec=30
+Nice=10
+IOSchedulingClass=idle
+CPUSchedulingPolicy=batch
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+NoNewPrivileges=yes
+ReadWritePaths=/var/lib/mobile-os/battery-stats /run/omamobile-battery-stats
+
+[Install]
+WantedBy=multi-user.target

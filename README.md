@@ -1,0 +1,114 @@
+<!-- SPDX-License-Identifier: MIT -->
+# omamobile-battery-stats
+
+Android-style battery usage for a Linux phone. It shows which apps and which parts of the phone used the battery, how fast it drains with the screen on and off, and which kernel wakeup sources woke it. Android's `BatteryStats` and `power_profile.xml` are the model, and the stock Android power profile can be reused as-is.
+
+It is device-agnostic. Per-device power profiles live in `share/profiles/<dt-compatible>.json`. Device packages can drop their own in `/usr/lib/omamobile/battery-stats.d/<dt-compatible>.json`, and `/etc/omamobile/battery-stats/profile.json` overrides both.
+
+**Status: testing, community package (paranoidsp).** Written for the OnePlus 7 (`oneplus,guacamoleb`) and 7T (`oneplus,hotdogb`), SM8150. The offline tests pass on x86. The sampler was timed read-only on both phones. The package itself is not installed on a phone yet. Written with an AI assistant; a human `Signed-off-by` from the owner is pending. Design notes and accuracy limits are in `docs/decisions/2026-12-19-battery-stats.md` in [paranoidsp/mobile-os](https://github.com/paranoidsp/mobile-os).
+
+## What it measures
+
+| Part | Source | Energy model (mA from the power profile) |
+| --- | --- | --- |
+| CPU, per app | `/proc/<pid>/stat` CPU ticks, and the CPU each process last ran on; `/proc/stat` busy time per core; cpufreq `stats/time_in_state` per policy | busy core-seconds per cluster x the mean `cpu.core_power.clusterN` at that cluster's frequency mix, plus `cpu.cluster_power`/`cpu.active` where the profile has them. Each cluster's energy is split over processes by their ticks on it. What is left over (irq time, processes that exited between samples) is `kernel (irq, exited)`. |
+| Apps | cgroup v2 path: `app-<launcher>-<id>@<x>.service` / `app-...-<n>.scope` (uwsm, systemd-run) -> the app id; system and user services by unit name; kernel threads -> `kernel`. Chromium `--app=URL` -> `web:<host>` for every process in that app's cgroup. Hyprland clients (socket `j/clients`, once per rollup) name processes that sit in a generic session cgroup. | |
+| GPU, per app | devfreq `trans_stat` (frequency mix) and GPU runtime-PM `runtime_active_time`. Per process: DRM fdinfo `drm-engine-*` ns, read only for processes found holding `/dev/dri/*`. | GPU active s x `omamobile.gpu.active` scaled by frequency (or `omamobile.gpu.speeds`/`.power` arrays). Android 11 profiles have no GPU entry, so the shipped number is an estimate. |
+| Screen | backlight `bl_power`, `actual_brightness`/`max_brightness` | on-time x (`screen.on` + `screen.full` x brightness) |
+| Wi-Fi, mobile network | `/sys/class/net/<if>/statistics` (`wlan*`; `rmnet_data*`, `qmapmux*`, `wwan*`, `rmnet_ipa*`), operstate, modem remoteproc state | `wifi.on` / `radio.on` (middle signal bin) while up, plus `*.active` x (tail + bytes / throughput) after traffic |
+| Bluetooth, GPS, audio, flashlight | rfkill + `hci*`; a `geoclue`/`gpsd` process running; `/proc/asound/*/pcm*p/sub*/status` RUNNING; `leds/*flash*|*torch*` brightness | `bluetooth.on`, `gps.on`, `dsp.audio`, `camera.flashlight` x on-time |
+| Awake / suspended | `CLOCK_BOOTTIME` - `CLOCK_MONOTONIC` = time suspended | awake x `cpu.awake` (legacy) / `cpu.idle`; suspended x `cpu.idle` (legacy) / `cpu.suspend` |
+| Kernel wakelocks | `/sys/class/wakeup/*` (`wakeup_count`, `active_count`, `total_time_ms`, `prevent_suspend_time_ms`), `/sys/power/suspend_stats` | deltas per rollup |
+| Measured | fuel gauge `charge_counter` if present, else `current_now` integrated while awake (the suspended part uses the profile), and capacity % x `battery.capacity` over longer windows | "unaccounted" = measured - estimated |
+
+## Overhead and disk writes
+
+- **RAM-first.** Each sample updates an in-memory window. A copy of the window goes to `/run/omamobile-battery-stats/current.json` (tmpfs), so the CLI sees the last minutes. The disk gets **one compact JSON line** (under 1-2 KB) in `/var/lib/mobile-os/battery-stats/rollups.jsonl` every `ROLLUP_INTERVAL` (900 s). It also writes one on plug/unplug, before suspend (at most once per `SUSPEND_FLUSH_MIN_GAP`, 300 s, via the `system-sleep` hook), and at shutdown. That is about 100-150 KB a day. The file rotates at 2 MiB and two old files are kept, which is weeks of history.
+- **CPU.** One sample costs about 28-31 ms of CPU on the phones (~360 processes, timed read-only on both on 2026-12-19). That is about **0.10-0.11% of one core** at 30 s with the screen on, and **0.03%** at 120 s with it off. The daemon also records its own CPU time in each rollup (`omamobile-battery status`).
+- **No wakelock.** The daemon sleeps on `CLOCK_MONOTONIC`, so it never wakes a suspended phone. After resume it accounts the suspended time from the clocks.
+
+## Commands
+
+```
+omamobile-battery                       summary since the last full charge (or all data)
+omamobile-battery -H 6                  the last 6 hours
+omamobile-battery --since unplug|boot   since unplugged / since this boot
+omamobile-battery apps|components|wakeups [-n 20]
+omamobile-battery sessions              plug / unplug / full events
+omamobile-battery now                   reading right now
+omamobile-battery <any of the above> --json
+omamobile-battery status                daemon, profile, measured overhead
+omamobile-battery profile               profile in use and where it came from
+sudo omamobile-battery profile extract --device -o /etc/omamobile/battery-stats/profile.json
+```
+
+`mobile-os-battery` is installed as an alias. Its `now`, `summary`, `sessions` and `procs` subcommands still work.
+
+### JSON (`--json`, schema `omamobile-battery-stats/1`)
+
+This is meant for a quickshell / Omarchy system-monitor page. Every field is plain numbers or strings:
+
+```
+{ "schema": "omamobile-battery-stats/1", "version", "generated",
+  "window":   { "label", "from", "to", "hours", "rollups" },
+  "battery":  { "now": { "capacity", "status", "current_mA", "voltage_V", "temp_C", "plugged", "screen_on", "brightness" },
+                "capacity_mAh" },
+  "drain":    { "measured_mAh", "measured_how", "estimated_mAh", "unaccounted_mAh", "capacity_drop_pct",
+                "pct_per_h": { "screen_on", "screen_off", "all" }, "mA_avg": { "screen_on", "screen_off" },
+                "screen_on_s", "screen_off_s", "awake_s", "suspended_s", "plugged_s", "avg_brightness" },
+  "components": [ { "id", "label", "mAh", "pct", "active_s" } ],
+  "apps":       [ { "id", "label", "kind", "mAh", "pct", "cpu_s", "gpu_s" } ],
+  "wakeups":    [ { "name", "wakeups", "activations", "active_s", "prevent_suspend_s" } ],
+  "suspend":  { "success", "fail" }, "events": [ { "event", "time", "capacity" } ],
+  "profile":  { "name", "path", "how" }, "collector": { "self_cpu_s", "cpu_pct", "running" } }
+```
+
+`pct` is the share of the larger of measured and estimated energy. A rate is `null` until there is enough data for it (30 min for %/h, 10 min for mA).
+
+## Power profiles
+
+`share/profiles/oneplus,hotdogb.json` (OnePlus 7T, 3800 mAh) and `oneplus,guacamoleb.json` (OnePlus 7, 3700 mAh) are the stock **OxygenOS 11 `power_profile.xml`**, converted 1:1, with Android's key names kept. Each comes from `/odm/overlay/OdmOverlay-framework-res.apk`, the highest-priority static overlay (1004) that targets `android`, which is the file Android itself used. The two differ only in capacity and in the 7T's extra 2.96 GHz prime-core step (540.04 mA). The only key we added is `omamobile.gpu.active` (450 mA at the top GPU step), and it is an **estimate**. `default.json` is a rough generic fallback.
+
+To extract the profile for another phone:
+
+```sh
+# on the phone, read-only (debugfs -c; nothing is mounted or written). Handles physical
+# system/vendor/odm partitions and dynamic partitions inside super (LP metadata).
+sudo omamobile-battery profile extract --device -o /etc/omamobile/battery-stats/profile.json
+# or on a PC, from stock images (payload.bin already unpacked)
+omamobile-battery profile extract --image-dir path/to/img --compatible vendor,board -o vendor,board.json
+# or from APKs you already have
+omamobile-battery profile extract --apk framework-res.apk *Overlay*framework-res*.apk -o out.json
+```
+
+## Install (a phone running omamobile)
+
+```sh
+# build (arch any: on the phone or any Arch machine; check() runs the offline tests)
+cd packages/omamobile-battery-stats && makepkg -f
+sudo pacman -U omamobile-battery-stats-0.1.0-1-any.pkg.tar.zst   # enables + starts the service
+omamobile-battery status        # daemon running, profile oneplus,<board> picked by DT compatible
+omamobile-battery now
+# after 15+ minutes
+omamobile-battery -H 1
+```
+
+Older trackers (`battery-care.service` with `mobile-os-battery`, or `omamobile-sm8150-battery.service`) can keep running next to it: they write to `/var/lib/mobile-os/battery/`, and this package writes to `/var/lib/mobile-os/battery-stats/`. Once this one is checked on a phone, disable the old one and point conformance's `battery_tracker.unit` at `omamobile-battery-stats.service`.
+
+## Checking it on a phone
+
+1. Charge to 100%, unplug, and use the phone normally for a few hours, including at least 1 h with the screen off.
+2. Run `omamobile-battery --since full`. With `charge_counter` missing (as on SM8150 `qcom-battery`), `measured` comes from capacity % x 3800/3700 mAh once the drop is 3% or more.
+3. `unaccounted` should be a modest share of measured, as on Android. If it is large and the screen was off most of the time, check `wakeups` and `suspended_s`: time awake that no process explains points at a wakeup source. If it is large with the screen on, the screen, GPU or modem numbers need measuring. Use `current_now` at a fixed brightness to check the screen, and a GPU load (a WebGL page) with the screen fixed to check `omamobile.gpu.active`.
+
+## Files
+
+```
+/usr/bin/omamobile-battery (+ mobile-os-battery alias)
+/usr/lib/systemd/system/omamobile-battery-stats.service (enabled by a vendor wants link)
+/usr/lib/systemd/system-sleep/omamobile-battery-stats   flush before suspend (rate-limited)
+/usr/share/omamobile-battery-stats/profiles/*.json      power profiles by DT compatible
+/etc/omamobile/battery-stats.conf                        settings (all optional)
+/var/lib/mobile-os/battery-stats/rollups.jsonl          history (0644)
+/run/omamobile-battery-stats/current.json               the live RAM window (0644)
+```

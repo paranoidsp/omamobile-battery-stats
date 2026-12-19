@@ -1,0 +1,48 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Measure the collector's cost on the machine it runs on: N snapshots + interval accounting of the
+real /proc and /sys (read-only; writes nothing). Prints CPU ms per sample and the implied % of one
+core at the default sample intervals.  Usage: test/measure [BIN] [N]"""
+import importlib.machinery
+import importlib.util
+import os
+import sys
+import time
+
+binp = sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(__file__), "..", "bin", "omamobile-battery")
+n = int(sys.argv[2]) if len(sys.argv) > 2 else 20
+os.environ.setdefault("OMB_SHARE", os.path.join(os.path.dirname(os.path.abspath(binp)), "..", "share"))
+loader = importlib.machinery.SourceFileLoader("omb", binp)
+spec = importlib.util.spec_from_loader("omb", loader)
+omb = importlib.util.module_from_spec(spec)
+loader.exec_module(omb)
+c = omb.conf()
+t0 = time.process_time()
+prof = omb.load_profile(c)[0]
+src = omb.Sources(c)
+acc = omb.Accountant(prof, src)
+setup = time.process_time() - t0
+prev = omb.snapshot(src)
+acc.gpu.discover(prev["procs"].keys(), full=True)
+gprev = acc.gpu.read()
+w = omb.new_window(prev["wall"])
+t0 = time.process_time()
+for _ in range(n):
+    time.sleep(0.2)
+    cur = omb.snapshot(src)
+    acc.gpu.discover(cur["procs"].keys())
+    g = acc.gpu.read()
+    acc.interval(prev, cur, w, gprev, g)
+    prev, gprev = cur, g
+per = (time.process_time() - t0) / n
+t0 = time.process_time()
+omb.wakeup_snapshot(src.wakeup)
+acc.labeler.refresh_hyprland()
+acc.gpu.discover(prev["procs"].keys(), full=True)
+roll = time.process_time() - t0
+ip, io = float(c["SAMPLE_INTERVAL"]), float(c["SAMPLE_INTERVAL_SCREEN_OFF"])
+ri = float(c["ROLLUP_INTERVAL"])
+print("processes %d, gpu clients %d, setup %.1f ms" % (len(prev["procs"]), len(acc.gpu.fds), setup * 1000))
+print("per sample %.1f ms CPU; per rollup extra %.1f ms" % (per * 1000, roll * 1000))
+print("=> screen on (every %gs): %.3f%% of one core; screen off awake (every %gs): %.3f%%" % (
+    ip, 100 * (per + roll * ip / ri) / ip, io, 100 * (per + roll * io / ri) / io))
