@@ -85,7 +85,7 @@ omamobile-battery profile extract --apk framework-res.apk *Overlay*framework-res
 
 ```sh
 # build (arch any: on the phone or any Arch machine; check() runs the offline tests)
-cd packages/omamobile-battery-stats && makepkg -f
+makepkg -f
 sudo pacman -U omamobile-battery-stats-0.1.0-1-any.pkg.tar.zst   # enables + starts the service
 omamobile-battery status        # daemon running, profile oneplus,<board> picked by DT compatible
 omamobile-battery now
