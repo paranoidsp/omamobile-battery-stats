@@ -1,0 +1,68 @@
+# SPDX-License-Identifier: MIT
+# On every push and pull request: the offline tests (test/all, with
+# shellcheck and ruff) and makepkg with check() in an Arch Linux container.
+# The package is arch=any, so building it on x86_64 gives the same files as
+# on the phone. On main the unsigned package goes to the rolling prerelease
+# "ci-latest" with SHA256SUMS; the [omamobile-sm8150] publisher
+# (paranoidsp/omamobile-sm8150-repo) verifies and signs it off CI.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    container: archlinux:latest
+    timeout-minutes: 20
+    steps:
+      - name: Packages
+        run: pacman -Syu --noconfirm --needed base-devel git python shellcheck ruff systemd
+      - uses: actions/checkout@v5
+      - name: A build user
+        run: |
+          useradd -m ci
+          chown -R ci: "$GITHUB_WORKSPACE"
+      - name: test/all
+        run: runuser -u ci -- test/all
+      - name: makepkg (with check)
+        run: |
+          runuser -u ci -- mkdir -p out
+          runuser -u ci -- env PACKAGER="omamobile-sm8150 CI <ci@invalid>" PKGDEST="$PWD/out" PKGEXT=.pkg.tar.zst makepkg -f --nodeps --noconfirm
+          cd out
+          sha256sum -- *.pkg.tar.zst > SHA256SUMS
+          { echo "repository: $GITHUB_REPOSITORY"; echo "commit: $GITHUB_SHA"
+            echo "run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            echo "built: $(date -u +%Y-%m-%dT%H:%M:%SZ)"; echo "signed: no"; } > BUILDINFO.txt
+          cat SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: package
+          path: out/
+          retention-days: 30
+
+  publish:
+    needs: build
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    concurrency:
+      group: publish-ci-latest
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          name: package
+          path: out
+      - name: Publish to ci-latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ci/publish-release out

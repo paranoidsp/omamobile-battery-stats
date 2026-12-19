@@ -1,0 +1,51 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# Put CI-built packages on a rolling GitHub prerelease of this repository
+# (default tag ci-latest), for the [omamobile-sm8150] publisher to pick up:
+# it checks SHA256SUMS, signs off CI and publishes. Nothing here is signed.
+#
+#   ci/publish-release DIR [TAG]
+#
+# DIR holds *.pkg.tar.zst and BUILDINFO.txt (makepkg (.github/workflows/ci.yml)). Each
+# package replaces any older file of the same package name on the release;
+# SHA256SUMS on the release is rewritten to cover every package asset, and
+# BUILDINFO.txt is kept per package name (BUILDINFO-<pkgname>.txt). Needs
+# gh with GH_TOKEN (contents: write) and GITHUB_REPOSITORY.
+set -euo pipefail
+dir=$1 tag=${2:-ci-latest}
+repo=${GITHUB_REPOSITORY:?}
+pkgname() { local b=${1%.pkg.tar.*}; b=${b%-*}; b=${b%-*}; echo "${b%-*}"; }  # strip -ver-rel-arch
+
+if ! gh release view "$tag" -R "$repo" >/dev/null 2>&1; then
+  gh release create "$tag" -R "$repo" --prerelease --title "CI builds ($tag, unsigned)" \
+    --notes "Unsigned packages built by GitHub Actions from this repository's main branch. Not a pacman repository: the [omamobile-sm8150] publisher (paranoidsp/omamobile-sm8150-repo) verifies SHA256SUMS, signs and publishes them. BUILDINFO-<pkgname>.txt names the commit and the run." >/dev/null
+fi
+mapfile -t assets < <(gh release view "$tag" -R "$repo" --json assets -q '.assets[].name')
+tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+gh release download "$tag" -R "$repo" -p SHA256SUMS -D "$tmp" 2>/dev/null || : > "$tmp/SHA256SUMS"
+
+new=()
+for f in "$dir"/*.pkg.tar.zst; do
+  b=${f##*/} n=$(pkgname "${f##*/}")
+  for a in "${assets[@]}"; do
+    [[ $a == *.pkg.tar.* && $a != "$b" && $(pkgname "$a") == "$n" ]] || continue
+    echo "removing older $a"; gh release delete-asset "$tag" "$a" -R "$repo" -y
+  done
+  cp "$dir/BUILDINFO.txt" "$tmp/BUILDINFO-$n.txt"
+  new+=("$f" "$tmp/BUILDINFO-$n.txt")
+done
+gh release upload "$tag" -R "$repo" --clobber "${new[@]}"
+
+# SHA256SUMS: the new packages' sums plus the kept lines of assets still there
+mapfile -t assets < <(gh release view "$tag" -R "$repo" --json assets -q '.assets[].name')
+(cd "$dir" && sha256sum -- *.pkg.tar.zst) > "$tmp/new"
+{
+  cat "$tmp/new"
+  while read -r sum file; do
+    grep -q " $file\$" "$tmp/new" && continue
+    printf '%s\n' "${assets[@]}" | grep -qxF "$file" && echo "$sum  $file"
+  done < "$tmp/SHA256SUMS"
+} | sort -k2 > "$tmp/SHA256SUMS.out"
+mv "$tmp/SHA256SUMS.out" "$tmp/SHA256SUMS"
+gh release upload "$tag" -R "$repo" --clobber "$tmp/SHA256SUMS"
+cat "$tmp/SHA256SUMS"
