@@ -42,8 +42,10 @@ mapfile -t assets < <(gh release view "$tag" -R "$repo" --json assets -q '.asset
 {
   cat "$tmp/new"
   while read -r sum file; do
-    grep -q " $file\$" "$tmp/new" && continue
-    printf '%s\n' "${assets[@]}" | grep -qxF "$file" && echo "$sum  $file"
+    # (if/fi, not &&: a false test as the loop's last command fails the pipeline under set -e + pipefail,
+    # which happened when the old package's line outlived its deleted asset)
+    if grep -q " $file\$" "$tmp/new"; then continue; fi
+    if [[ " ${assets[*]} " == *" $file "* ]]; then echo "$sum  $file"; fi
   done < "$tmp/SHA256SUMS"
 } | sort -k2 > "$tmp/SHA256SUMS.out"
 mv "$tmp/SHA256SUMS.out" "$tmp/SHA256SUMS"
