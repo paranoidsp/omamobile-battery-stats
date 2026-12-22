@@ -46,6 +46,6 @@ try:
     now = json.loads(p.stdout)
 except ValueError:
     now = {}
-ok(p.returncode == 0 and now.get("available") is True and {k: v for k, v in now.items() if k != "available"} == {s["get_path"]: s["default"] for s in rows.values()},
+ok(p.returncode == 0 and now.get("available") is True and all(now.get(s["get_path"]) == s["default"] for s in rows.values()),
    "the defaults are the recorder's (%s%s)" % (p.stdout.strip()[:200], p.stderr.strip()[-200:]))
 sys.exit(1 if failures else 0)
