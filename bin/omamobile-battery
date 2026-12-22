@@ -527,7 +527,7 @@ def read_stat_cpus():
 def read_cgroups():
     """cgroup path -> CPU time its own processes used so far (us), those that have ended included."""
     total, root = {}, P("/sys/fs/cgroup")
-    for d, subs, files in os.walk(root):
+    for d, _subs, files in os.walk(root):
         if d == root or "cpu.stat" not in files:
             continue
         for line in (rd(d + "/cpu.stat") or "").splitlines():
@@ -972,7 +972,7 @@ class Accountant:
         rest_ticks = max(0, sum(cl_busy_j.values()) - tot_ticks)
         if rest > 0.01 and rest_ticks > 0:
             live = {}
-            for pid, comm, start, ppid, d, ci in rows:
+            for pid, _comm, start, _ppid, d, _ci in rows:
                 cg = self.labeler.cache.get((pid, start), ("", "", ""))[2]
                 live[cg] = live.get(cg, 0) + d
             gone = {}
