@@ -50,8 +50,10 @@ DEFAULTS = {
     "SUSPEND_FLUSH_MIN_GAP": "300",
     "STATE_DIR": "/var/lib/mobile-os/battery-stats",
     "RUN_DIR": "/run/omamobile-battery-stats",
-    "ROLLUP_MAX_BYTES": "2097152",
-    "ROLLUP_KEEP": "2",
+    "DETAIL_DAYS": "7",
+    "HISTORY_DAYS": "30",
+    "DETAIL_MAX_BYTES": "4194304",
+    "HISTORY_MAX_BYTES": "3145728",
     "APPS_PER_ROLLUP": "30",
     "WAKEUPS_PER_ROLLUP": "25",
     "PROFILE": "auto",
@@ -1238,7 +1240,7 @@ def compact(w, c):
     r["meas"] = {k: (round(v, 3) if isinstance(v, float) else v) for k, v in w["meas"].items()}
     r["comp"] = {k: round(v, 4) for k, v in w["comp"].items() if v > 0}
     r["comp_s"] = {k: round(v, 1) for k, v in w["comp_s"].items() if v > 0}
-    apps = sorted(w["apps"].items(), key=lambda kv: -kv[1][3])
+    apps = sorted(w["apps"].items(), key=lambda kv: (kv[0] == "(other)", -kv[1][3]))     # what is merged already comes last
     n = int(c["APPS_PER_ROLLUP"])
     keep = {k: [v[0], round(v[1], 2), round(v[2], 3), round(v[3], 4), round(v[4], 1)] for k, v in apps[:n]}
     if len(apps) > n:
@@ -1268,15 +1270,6 @@ class Daemon:
         sd = self.c["STATE_DIR"]
         os.makedirs(sd, exist_ok=True)
         path = os.path.join(sd, "rollups.jsonl")
-        try:
-            if os.path.getsize(path) >= int(self.c["ROLLUP_MAX_BYTES"]):
-                keep = int(self.c["ROLLUP_KEEP"])
-                for i in range(keep - 1, 0, -1):
-                    if os.path.exists("%s.%d" % (path, i)):
-                        os.replace("%s.%d" % (path, i), "%s.%d" % (path, i + 1))
-                os.replace(path, path + ".1")
-        except OSError:
-            pass
         rec = compact(w, self.c)
         rec["boot"] = self.boot_id
         rec["profile"] = self.prof.name
@@ -1287,11 +1280,21 @@ class Daemon:
             size = os.fstat(fd).st_size
             if size and os.pread(fd, 1, size - 1) != b"\n":
                 line = "\n" + line
-            os.write(fd, line.encode())
-            os.fsync(fd)
+            data = line.encode()
+            try:
+                if os.write(fd, data) != len(data):
+                    raise OSError(28, "the disk is full")
+                os.fsync(fd)
+            except OSError:
+                os.ftruncate(fd, size)           # a full disk: leave no half line behind
+                raise
         finally:
             os.close(fd)
         self.last_disk = time.monotonic()
+        try:
+            thin(self.c)
+        except (OSError, ValueError, KeyError) as e:
+            print("omamobile-battery: cannot thin out the history: %s" % e, file=sys.stderr)
 
     def write_live(self, w, snap):
         rd_ = self.c["RUN_DIR"]
@@ -1370,19 +1373,19 @@ class Daemon:
                     o = wake_prev.get(name, [0, 0, 0, 0])
                     dv = [max(0, x - y) for x, y in zip(v, o, strict=False)]
                     if any(dv):
-                        w["wake"][name] = dv
-                w["susp"] = {k: v - susp_prev.get(k, 0) for k, v in ss.items()}
+                        w["wake"][name] = [x + y for x, y in zip(dv, w["wake"].get(name, [0, 0, 0, 0]), strict=True)]
+                w["susp"] = {k: v - susp_prev.get(k, 0) + w["susp"].get(k, 0) for k, v in ss.items()}
                 wake_prev, susp_prev = wk, ss
                 c1 = sum(os.times()[:2])
-                w["self_cpu_s"] = c1 - cpu0
+                w["self_cpu_s"] += c1 - cpu0
                 cpu0 = c1
                 if event:
                     w["events"].append(event)
                 try:
                     self.write_rollup(w)
-                except OSError as e:
+                    w = new_window(cur["wall"])
+                except OSError as e:             # a full disk: go on with the same window, the next try writes both
                     print("omamobile-battery: cannot write rollup: %s" % e, file=sys.stderr)
-                w = new_window(cur["wall"])
                 last_roll = cur["mono"]
                 if cur["mono"] - last_maint >= float(self.c["ROLLUP_INTERVAL"]) - 60:
                     last_maint = cur["mono"]
@@ -1413,29 +1416,151 @@ class Daemon:
 
 # ---------------------------------------------------------------- reading data back
 
-def load_rollups(c, since_ts=0):
-    sd = c["STATE_DIR"]
-    paths = sorted(glob.glob(os.path.join(sd, "rollups.jsonl.*")), key=lambda p: -int(p.rsplit(".", 1)[1]))
-    paths.append(os.path.join(sd, "rollups.jsonl"))
+def read_rows(path, since_ts=0):
     rows = []
-    for p in paths:
-        try:
-            if since_ts and os.stat(p).st_mtime < since_ts - 86400:
-                continue                 # rotated away before the range starts
-            with open(p) as f:
-                for line in f:
-                    if since_ts:         # t1 is always near the start: skip old lines without parsing them
-                        i = line.find('"t1":', 0, 60)
-                        if i > 0 and line[i + 5:i + 15].isdigit() and int(line[i + 5:i + 15]) < since_ts:
-                            continue
-                    try:
-                        r = json.loads(line)
-                    except ValueError:
+    try:
+        with open(path, errors="replace") as f:
+            for line in f:
+                if since_ts:             # t1 is always near the start: skip old lines without parsing them
+                    i = line.find('"t1":', 0, 60)
+                    if i > 0 and line[i + 5:i + 15].isdigit() and int(line[i + 5:i + 15]) < since_ts:
                         continue
-                    if r.get("t1", 0) >= since_ts:
+                try:
+                    r = json.loads(line)
+                    if r["t1"] >= since_ts and r["t0"] <= r["t1"]:
                         rows.append(r)
+                except (ValueError, KeyError, TypeError):
+                    continue
+    except OSError:
+        pass
+    return rows
+
+
+def detail_paths(c):
+    sd = c["STATE_DIR"]                  # rollups.jsonl.N: rotated by versions before 0.2.0
+    return sorted(glob.glob(os.path.join(sd, "rollups.jsonl.[0-9]*")), key=lambda p: -int(p.rsplit(".", 1)[1])) + [
+        os.path.join(sd, "rollups.jsonl")]
+
+
+def coarse(rows, bucket=3600):
+    """Merge rollups into steps of `bucket` seconds, charging and discharging apart. Same shape as a rollup."""
+    out = []
+    for r in rows:
+        key = (r["t0"] // bucket, on_battery(r) >= 0.5)
+        if out and out[-1][0] == key:
+            out[-1][1].append(r)
+        else:
+            out.append((key, [r]))
+    res = []
+    for _key, g in out:
+        if len(g) == 1 and g[0].get("n"):
+            res.append(g[0])
+            continue
+        m = merge(g)
+        m["trk"] = []
+        for r in g:
+            t = r.get("trk")
+            if not t:
+                continue
+            total = sum(e[1] for e in t) or 1
+            flags = sum(bit for bit in (T_SCREEN, T_PLUG, T_CHARGE, T_SLEEP) if sum(e[1] for e in t if e[3] & bit) > total / 2)
+            mas = [(e[4], e[1]) for e in t if e[4] is not None]
+            ma = sum(a * b for a, b in mas) / sum(b for _a, b in mas) if sum(b for _a, b in mas) else None
+            m["trk"].append([r["t0"] - g[0]["t0"], r["t1"] - r["t0"], t[-1][2], flags, ma])
+        r = compact(m, {"APPS_PER_ROLLUP": "15", "WAKEUPS_PER_ROLLUP": "10"})
+        if not all("dis_s" in x for x in g):
+            for k in ("dis_s", "chg_s", "chg_mAh"):
+                r.pop(k)                         # from before 0.2.0: not known
+        caps = [x[k] for x in g for k in ("cap0", "cap1") if x.get(k) is not None]
+        if caps:
+            r["cap0"], r["cap1"] = caps[0], caps[-1]
+        r["boot"], r["n"] = g[-1].get("boot"), sum(x.get("n", 1) for x in g)
+        res.append(r)
+    return res
+
+
+def replace_file(path, rows, limit):
+    """Write rows (the newest that fit into `limit` bytes) beside the file, then swap it in: a power cut leaves
+    either the old file or the new one."""
+    lines, size = [], 0
+    for r in reversed(rows):
+        line = json.dumps(r, separators=(",", ":")) + "\n"
+        size += len(line)
+        if size > limit:
+            break
+        lines.append(line)
+    tmp = path + ".tmp"
+    try:
+        with open(tmp, "w") as f:
+            f.writelines(reversed(lines))
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            os.unlink(tmp)
         except OSError:
             pass
+        raise
+    fd = os.open(os.path.dirname(path), os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def thin(c, force=False):
+    """Everything older than DETAIL_DAYS goes into history.jsonl in steps of an hour, kept for HISTORY_DAYS.
+    Runs when a day's worth is due or a file grew too big. The history is written first; rows that are in both
+    files after a power cut are counted once (load_rollups). Ages count from the newest row, not from the clock:
+    a wrong clock must not delete anything."""
+    paths = detail_paths(c)
+    main = paths[-1]
+    limit, days = int(c["DETAIL_MAX_BYTES"]), float(c["DETAIL_DAYS"])
+    size = sum(os.path.getsize(p) for p in paths if os.path.exists(p))
+    first = None
+    try:
+        with open(paths[0]) as f:
+            first = json.loads(f.readline())["t1"]
+    except (OSError, ValueError, KeyError):
+        pass
+    with open(main, "rb") as f:
+        f.seek(max(0, os.path.getsize(main) - 65536))
+        try:
+            newest = json.loads(f.read().splitlines()[-1])["t1"]
+        except (ValueError, KeyError, IndexError):
+            return False
+    if not force and size <= limit and len(paths) == 1 and (first is None or newest - first < (days + 1) * 86400):
+        return False
+    hist = os.path.join(c["STATE_DIR"], "history.jsonl")
+    old = read_rows(hist)
+    done = max((r["t1"] for r in old), default=0)
+    rows = sorted((r for p in paths for r in read_rows(p) if r["t1"] > done), key=lambda r: r["t0"])
+    cut = newest - days * 86400
+    room = limit * 0.75                          # far more than usual: less of it stays in detail
+    for r in reversed(rows):
+        room -= len(json.dumps(r, separators=(",", ":"))) + 1
+        if room < 0:
+            cut = max(cut, r["t1"] + 3600)
+            break
+    cut -= cut % 3600                            # whole hours only, or the next run would split one
+    gone = [r for r in rows if r["t1"] <= cut]
+    keep = [r for r in rows if r["t1"] > cut]
+    if gone:
+        merged = [r for r in old + coarse(gone) if r["t1"] > newest - float(c["HISTORY_DAYS"]) * 86400 - 3600]
+        replace_file(hist, merged, int(c["HISTORY_MAX_BYTES"]))
+    replace_file(main, keep, limit)
+    for p in paths[:-1]:
+        os.unlink(p)
+    return True
+
+
+def load_rollups(c, since_ts=0):
+    rows = read_rows(os.path.join(c["STATE_DIR"], "history.jsonl"), since_ts)
+    done = max((r["t1"] for r in rows), default=0)
+    for p in detail_paths(c):
+        rows += [r for r in read_rows(p, since_ts) if r["t1"] > done]
     live = None
     try:
         with open(os.path.join(c["RUN_DIR"], "current.json")) as f:
@@ -1495,6 +1620,18 @@ def merge(rows):
     return tot
 
 
+def charge_limit(src):
+    """(limit % or None, can one be set here?). The threshold sits on the battery or the charger, or is the
+    value Settings saved (a phone whose limit is kept by a service)."""
+    can = os.path.exists(P("/usr/share/omamobile/charge-limit.conf"))
+    for d in [src.battery] + src.chargers:
+        v = rdi(d + "/charge_control_end_threshold") if d else None
+        if v is not None:
+            return (v if 0 < v < 100 else None), True
+    v = rdi(P("/etc/omamobile/charge-limit")) if can else None
+    return (v if v is not None and 0 < v < 100 else None), can
+
+
 def battery_now(c):
     src = Sources(c)
     b = src.battery
@@ -1506,13 +1643,14 @@ def battery_now(c):
     plug = any(rd(d + "/online") == "1" for d in src.chargers)
     way = Direction(os.path.join(c["STATE_DIR"], "current-sign"))
     bat = {"ua": ua, "status": st}
+    limit, can = charge_limit(src)
     flow = way.charging_ma(bat, plug)
     return {"capacity": rdi(b + "/capacity"), "status": st,
             "current_mA": None if ua is None else round(ua / 1000.0, 1),
             "voltage_V": None if rdi(b + "/voltage_now") is None else round(rdi(b + "/voltage_now") / 1e6, 3),
             "temp_C": None if rdi(b + "/temp") is None else rdi(b + "/temp") / 10.0,
             "plugged": plug, "discharging": way.discharging(bat, plug),
-            "limit": rdi(b + "/charge_control_end_threshold"),
+            "limit": limit, "can_limit": can,
             "flow_mA": None if flow is None else round(flow, 1),       # + = into the battery, whatever the driver says
             "screen_on": on, "brightness": round(bright, 3)}
 

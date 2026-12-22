@@ -6,7 +6,7 @@ final `-1`). Features raise the middle number, fixes the last.
 ## 0.2.0 (unreleased)
 
 - Keeps the battery level over time, with when the screen was on, when the phone slept and when it charged: this is what the new Battery tab in the system monitor draws.
-- Finer steps while the screen is on: every 5 minutes instead of 15. About three weeks of history stay on the phone.
+- Finer steps while the screen is on: every 5 minutes instead of 15. 30 days of history stay on the phone, the last 7 in full detail and the rest by the hour. That takes 3 to 4 MB, never more than 7.
 - Charging is no longer counted as use. The kernel sometimes says "Discharging" on the charger; the current now decides.
 - History survives a battery that ran flat, and a clock that is wrong until the network corrects it.
 - Shows how long an app used the processor with the screen off.

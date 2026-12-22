@@ -316,6 +316,16 @@ ok(way(None, True, "Discharging") == (True, None) and way(None, True, "Charging"
 ok(open(os.path.join(STATE, "current-sign")).read() == "-1", "the learned sign is kept for the next start")
 ok(omb.Direction(os.path.join(STATE, "current-sign")).charging_ma({"ua": -1500000}, True) == 1500.0, "... and used")
 
+src = omb.Sources(c)
+ok(omb.charge_limit(src) == (None, False), "no charge limit on this phone")
+w("/usr/share/omamobile/charge-limit.conf", "supply=pm8150b-charger\n")
+w("/etc/omamobile/charge-limit", "80\n")
+ok(omb.charge_limit(src) == (80, True), "a saved charge limit")
+w("/sys/class/power_supply/pm8150b-charger/charge_control_end_threshold", "85\n")
+ok(omb.charge_limit(src) == (85, True), "the charger's own threshold wins")
+w("/sys/class/power_supply/pm8150b-charger/charge_control_end_threshold", "100\n")
+ok(omb.charge_limit(src) == (None, True), "100 is no limit")
+
 # the scripted day: its driver has the opposite sign and its status is wrong on the cable
 ok(tot["chg_s"] == 240 and tot["chg_mAh"] > 50, "charging measured from the current (%.0f s, %.0f mAh)" % (tot["chg_s"], tot["chg_mAh"]))
 ok(all(min(r["dis_s"], r["chg_s"]) <= 120 for r in lines), "a rollup ends when charging starts or stops, one sample late at most (%s)" % [
@@ -342,9 +352,6 @@ d2 = omb.Daemon(c2)
 d2.write_rollup(omb.new_window(1.8e9))
 got, _ = omb.load_rollups(dict(c2, RUN_DIR=os.path.join(TMP, "norun")))
 ok(len(got) == 2, "half a line left by a flat battery costs only itself")
-# rotation: at least 4 days stay
-ok(int(c["ROLLUP_MAX_BYTES"]) * int(c["ROLLUP_KEEP"]) > 4 * 3000 * 200, "history on disk covers more than 4 busy days")
-
 ph.wall0 -= 40 * 365 * 86400            # the clock starts in the past
 c3 = dict(c, STATE_DIR=os.path.join(TMP, "clock"), RUN_DIR=os.path.join(TMP, "clockrun"))
 ph.flush()
@@ -395,6 +402,71 @@ ok([b["bat"] for b in t["buckets"]] == [1, 1, 0, 0, 1], "0.1 rollups: on the cab
 ok(t["level"][0][1] == 78 and any(p[1] == 70 for p in t["level"]) and not any(p[2] for p in t["level"]), "0.1 rollups: levels worked out from the plug events (%s)" % t["level"])
 empty = omb.timeline(dict(ct, STATE_DIR=os.path.join(TMP, "nothing")), 24.0)
 ok(empty["buckets"] == [] and empty["level"] == [], "timeline without any history")
+# ------------------------------------------------------------------ 30 days on disk
+
+LONG = os.path.join(TMP, "long")
+synth = [sys.executable, "-I", os.path.join(os.path.dirname(os.path.abspath(__file__)), "synth.py"), LONG, "--end", str(END), "--days", "45", "--net"]
+subprocess.run(synth, capture_output=True, check=True, env=dict(os.environ, TZ="UTC"))
+cl = dict(c, STATE_DIR=LONG, RUN_DIR=os.path.join(TMP, "norun"))
+month = lambda: [r for r in omb.load_rollups(cl, END - 30 * 86400)[0] if r["t0"] >= END - 30 * 86400 + 7200]  # noqa: E731
+total = lambda rows: (sum(r["meas"]["cap_drop"] for r in rows), round(sum(sum(r["comp"].values()) for r in rows)),  # noqa: E731
+                      round(sum(v[3] for r in rows for v in r["apps"].values())), round(sum(r["dis_s"] for r in rows) / 3600))
+full_size = os.path.getsize(os.path.join(LONG, "rollups.jsonl"))
+was = total(month())
+# as an older version left it: two rotated files beside the current one
+allrows = open(os.path.join(LONG, "rollups.jsonl")).readlines()
+third = len(allrows) // 3
+for name, part in ((".2", allrows[:third]), (".1", allrows[third:2 * third]), ("", allrows[2 * third:])):
+    with open(os.path.join(LONG, "rollups.jsonl" + name), "w") as f:
+        f.writelines(part)
+ok(omb.thin(cl), "the history is thinned out")
+now_ = total(month())
+ok(all(abs(a - b) <= max(3, 0.003 * a) for a, b in zip(was, now_, strict=True)), "30 days keep their totals (%s, %s)" % (was, now_))
+sizes = {f: os.path.getsize(os.path.join(LONG, f)) for f in sorted(os.listdir(LONG))}
+ok(set(sizes) == {"history.jsonl", "rollups.jsonl"} and sum(sizes.values()) < 5e6, "30 days take %.1f MB (45 days in detail: %.1f MB) %s" % (
+    sum(sizes.values()) / 1e6, full_size / 1e6, sizes))
+h = omb.read_rows(os.path.join(LONG, "history.jsonl"))
+det = omb.read_rows(os.path.join(LONG, "rollups.jsonl"))
+span = (h[-1]["t1"] - h[0]["t0"]) / 86400
+ok(h[-1]["t1"] <= det[0]["t0"] + 1 and 22 <= span <= 27.1, "after the first thinning the detail and %.1f days of history meet without overlap" % span)
+ok(not omb.thin(cl), "it doesn't run again until a day's worth is due")
+before_cut = total(month())
+with open(os.path.join(LONG, "rollups.jsonl"), "w") as f:           # power cut between the two files: old detail still there
+    f.writelines(allrows)
+ok(total(month()) == before_cut or all(abs(a - b) <= 3 for a, b in zip(total(month()), before_cut, strict=True)), "a power cut between the two files counts nothing twice")
+ok(omb.thin(cl, force=True) and all(abs(a - b) <= 3 for a, b in zip(total(month()), before_cut, strict=True)), "... and the next run cleans up")
+real_replace = omb.os.replace
+hash_ = [open(os.path.join(LONG, f)).read() for f in sorted(os.listdir(LONG))]
+
+
+def full(*_a):
+    raise OSError(28, "No space left on device")
+
+
+omb.os.replace = full
+try:
+    omb.thin(cl, force=True)
+    ok(False, "a full disk is reported")
+except OSError:
+    pass
+omb.os.replace = real_replace
+ok(hash_ == [open(os.path.join(LONG, f)).read() for f in sorted(os.listdir(LONG))], "a full disk while thinning leaves both files as they were, and no scrap")
+real_write = omb.os.write
+omb.os.write = lambda fd, data: real_write(fd, data[:20])
+try:
+    omb.Daemon(cl).write_rollup(omb.new_window(END))
+    ok(False, "a short write is reported")
+except OSError:
+    pass
+omb.os.write = real_write
+ok(open(os.path.join(LONG, "rollups.jsonl")).read() == hash_[1], "a full disk while appending leaves no half line")
+small = dict(cl, DETAIL_MAX_BYTES="400000", HISTORY_MAX_BYTES="300000")
+omb.thin(small)
+omb.thin(small, force=True)
+ok(all(os.path.getsize(os.path.join(LONG, f)) <= n for f, n in (("rollups.jsonl", 400000), ("history.jsonl", 300000))), "the size limits hold")
+mo = omb.timeline(cl, 720.0, 14400)
+ok(len(json.dumps(mo, separators=(",", ":"))) < 400000 and mo["buckets"], "timeline: 30 days")
+
 omb.clocks = clock0
 
 # ------------------------------------------------------------------ CLI against the fake root
