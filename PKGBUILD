@@ -5,7 +5,7 @@
 # Device-agnostic; per-device profiles in share/profiles keyed by DT compatible.
 pkgname=omamobile-battery-stats
 pkgver=$(cat "${startdir:-.}/version")
-pkgrel=2
+pkgrel=1
 pkgdesc="Omamobile battery stats: per-app/per-component energy (Android BatteryStats model), wakeups, drain rates"
 arch=(any)
 url="https://github.com/paranoidsp/omamobile-battery-stats"
