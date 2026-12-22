@@ -423,12 +423,12 @@ ok(omb.thin(cl), "the history is thinned out")
 now_ = total(month())
 ok(all(abs(a - b) <= max(3, 0.003 * a) for a, b in zip(was, now_, strict=True)), "30 days keep their totals (%s, %s)" % (was, now_))
 sizes = {f: os.path.getsize(os.path.join(LONG, f)) for f in sorted(os.listdir(LONG))}
-ok(set(sizes) == {"history.jsonl", "rollups.jsonl"} and sum(sizes.values()) < 5e6, "30 days take %.1f MB (45 days in detail: %.1f MB) %s" % (
+ok(set(sizes) == {"days.jsonl", "history.jsonl", "rollups.jsonl"} and sum(sizes.values()) < 6e6, "45 days take %.1f MB (45 days in detail: %.1f MB) %s" % (
     sum(sizes.values()) / 1e6, full_size / 1e6, sizes))
 h = omb.read_rows(os.path.join(LONG, "history.jsonl"))
 det = omb.read_rows(os.path.join(LONG, "rollups.jsonl"))
 span = (h[-1]["t1"] - h[0]["t0"]) / 86400
-ok(h[-1]["t1"] <= det[0]["t0"] + 1 and 22 <= span <= 27.1, "after the first thinning the detail and %.1f days of history meet without overlap" % span)
+ok(h[-1]["t1"] <= det[0]["t0"] + 1 and 36 <= span <= 40, "after the first thinning the detail and %.1f days of history meet without overlap" % span)
 ok(not omb.thin(cl), "it doesn't run again until a day's worth is due")
 before_cut = total(month())
 with open(os.path.join(LONG, "rollups.jsonl"), "w") as f:           # power cut between the two files: old detail still there
@@ -459,11 +459,129 @@ try:
 except OSError:
     pass
 omb.os.write = real_write
-ok(open(os.path.join(LONG, "rollups.jsonl")).read() == hash_[1], "a full disk while appending leaves no half line")
+ok(open(os.path.join(LONG, "rollups.jsonl")).read() == hash_[2], "a full disk while appending leaves no half line")
 small = dict(cl, DETAIL_MAX_BYTES="400000", HISTORY_MAX_BYTES="300000")
 omb.thin(small)
 omb.thin(small, force=True)
 ok(all(os.path.getsize(os.path.join(LONG, f)) <= n for f, n in (("rollups.jsonl", 400000), ("history.jsonl", 300000))), "the size limits hold")
+
+# ------------------------------------------------------------------ a year on disk, and every charge in it
+
+YEAR = os.path.join(TMP, "year")
+os.makedirs(YEAR)
+year_rows = []
+one_piece = [json.loads(x) for x in allrows]
+for k in range(8, -1, -1):                          # the 45 days nine times over
+    back = k * 45 * 86400
+    year_rows += [dict(r, t0=r["t0"] - back, t1=r["t1"] - back, events=[[e[0], e[1] - back, e[2]] for e in r["events"]])
+                  for r in one_piece if r["t0"] - back > END - 380 * 86400]
+with open(os.path.join(YEAR, "rollups.jsonl"), "w") as f:
+    f.writelines(omb.dump(r) for r in year_rows)
+cy = dict(c, STATE_DIR=YEAR, RUN_DIR=os.path.join(TMP, "norun"))
+inside = [r for r in year_rows if r["t0"] >= END - 300 * 86400 + 86400]
+cl_, cl_src = omb.ChargeLog(cy), omb.Sources(c)
+real_fsync = omb.os.fsync
+omb.os.fsync = lambda fd: None                      # 400 charges; the test disk has better things to do
+for r in year_rows:
+    for x in range(int(r["t0"]) + 120, int(r["t1"]) + 1, 120):
+        f = (x - r["t0"]) / max(1, r["t1"] - r["t0"])
+        ma = r["chg_mAh"] * 3600 / (r["t1"] - r["t0"]) if r["plug_s"] else -200.0
+        cl_.sample(x, bool(r["plug_s"]), {"cap": round(r["cap0"] + (r["cap1"] - r["cap0"]) * f), "uv": 3900000 + x % 7000,
+                                          "temp": 280 + x % 40}, ma, cl_src)
+omb.os.fsync = real_fsync
+raw_total = total(inside)
+ok(omb.thin(dict(cy, DETAIL_MAX_BYTES="400000000")), "a year is thinned out")
+sizes = {f: os.path.getsize(os.path.join(YEAR, f)) for f in sorted(os.listdir(YEAR))}
+charges = omb.load_charges(cy)
+print("# a made-up year on disk: %s, %d charges" % (", ".join("%s %.2f MB" % (k, v / 1e6) for k, v in sizes.items()), len(charges)))
+ok(sizes["history.jsonl"] < 0.9 * int(c["HISTORY_MAX_BYTES"]) and sizes["charges.jsonl"] < 0.9 * int(c["LOG_MAX_BYTES"]), "a year fits its size limits")
+span = (omb.read_rows(os.path.join(YEAR, "history.jsonl"))[-1]["t1"] - omb.read_rows(os.path.join(YEAR, "history.jsonl"))[0]["t0"]) / 86400
+ok(356 <= span <= 373, "a year of hours is kept (%.0f days beside the 7 in detail)" % span)
+for by_day in (False, True):
+    got = total([r for r in omb.load_rollups(cy, END - 300 * 86400, by_day=by_day)[0] if r["t0"] >= END - 300 * 86400 + 86400 - END % 86400])
+    ok(all(abs(a - b) <= max(3, 0.01 * a) for a, b in zip(raw_total, got, strict=True)), "300 days keep their totals, read by %s (%s, %s)" % ("day" if by_day else "hour", raw_total, got))
+t0_ = omb.time.perf_counter()
+yr = omb.timeline(cy, 8760.0, 86400)
+t1_ = omb.time.perf_counter()
+mo = omb.timeline(cy, 720.0, 14400)
+t2_ = omb.time.perf_counter()
+print("# timeline: a year %.2f s, %d kB; 30 days %.2f s, %d kB" % (t1_ - t0_, len(omb.dump(yr)) / 1000, t2_ - t1_, len(omb.dump(mo)) / 1000))
+late = END - 20 * 86400
+ok(omb.read_rows(os.path.join(YEAR, "history.jsonl"), late) == [r for r in omb.read_rows(os.path.join(YEAR, "history.jsonl")) if r["t1"] >= late],
+   "the last weeks are found in a year without reading all of it")
+ok(len(omb.dump(yr)) < 950000 and yr["level"][0][0] < END - 355 * 86400 and yr["level"][-1][0] > END - 7200, "timeline: a year, from end to end")
+ok(all(a[0] <= b[0] for a, b in zip(yr["level"], yr["level"][1:], strict=False)), "timeline: a year's levels in order")
+ok(len(charges) > 380 and all(x["pts"][0][1] == x["cap0"] and x["pts"] == sorted(x["pts"]) and x["cap1"] >= x["cap0"] for x in charges), "every charge has its curve")
+deep = max(charges, key=lambda x: x["cap1"] - x["cap0"])
+ok(len({p[1] for p in deep["pts"]}) >= (deep["cap1"] - deep["cap0"]) * 0.8 and len(deep["pts"]) <= 600, "a charge from %d to %d%% has %d points" % (deep["cap0"], deep["cap1"], len(deep["pts"])))
+mah = (deep["cap1"] - deep["cap0"]) * 38.0
+ok(abs(deep["mAh"] - mah) < 0.1 * mah, "... and its charge: %.0f mAh for %.0f" % (deep["mAh"], mah))
+
+# a charge over a restart, a flat battery, and one that ended unseen
+CH = os.path.join(TMP, "charge")
+os.makedirs(CH)
+cc_ = dict(c, STATE_DIR=CH)
+src_ = omb.Sources(c)
+bat_ = lambda cap: {"cap": cap, "uv": 4000000, "temp": 300}  # noqa: E731
+g_ = omb.ChargeLog(cc_)
+for i in range(20):
+    g_.sample(END + i * 60, True, bat_(20 + i), 1500.0, src_)
+g_.save()
+g_ = omb.ChargeLog(cc_)
+g_.sample(END + 25 * 60, True, bat_(45), 1500.0, src_)
+ok(g_.rec["t0"] == END and not os.path.exists(os.path.join(CH, "charges.jsonl")), "a restart in the middle of a charge goes on with it")
+ok(omb.load_charges(cc_)[-1]["running"] == 1, "the running charge is shown")
+g_.save()
+g_ = omb.ChargeLog(cc_)
+g_.sample(END + 20000, False, bat_(80), -200.0, src_)
+one = omb.load_charges(cc_)
+ok(len(one) == 1 and one[0]["cut"] == 1 and one[0]["cap1"] == 45 and g_.rec is None, "a charge that ended while the recorder was off is kept, marked")
+g_.sample(END + 21000, True, bat_(50), 900.0, src_)
+g_.sample(END + 21060, True, bat_(50), 900.0, src_)
+g_.sample(END + 21090, False, bat_(50), -200.0, src_)
+ok(len(omb.load_charges(cc_)) == 1, "a cable in for a minute is no charge")
+w("/proc/device-tree/compatible", "oneplus,hotdogb\0qcom,sm8150\0")
+g_.sample(END + 22000, True, dict(bat_(50), temp=240), 900.0, src_)
+ok(g_.rec["pts"][0][4] is None and omb.temp_stuck(240) and not omb.temp_stuck(251), "the 7T's 24.0 degrees are not kept as a temperature")
+os.unlink(FAKE + "/proc/device-tree/compatible")
+with open(os.path.join(CH, "charge-now.json"), "w") as f:
+    f.write('{"v":1,"t0":17')
+ok(omb.ChargeLog(cc_).rec is None, "half a file from a power cut is no charge")
+
+# ------------------------------------------------------------------ estimates, and how good they were
+
+row_ = lambda t, bat, pct, put=0.0: (t, t + 600, bat, pct, put)  # noqa: E731
+e_ = omb.estimate([row_(END - 7200 + i * 600, True, 2.0) for i in range(12)], END, 60, False, -300.0, 3800)
+ok(e_["k"] == "left" and abs(e_["s"] - 5 * 3600) < 5, "12 % an hour at 60 %: 5 h left")
+ok(omb.estimate([row_(END - 600, True, 2.0)], END, 60, False, -300.0, 3800) is None, "ten minutes on battery are too little to tell")
+e_ = omb.estimate([], END, 40, True, 1900.0, 3800, 80)
+ok(e_ == {"k": "full", "s": 2880, "goal": 80, "mA": 1900}, "40 to a limit of 80 % at 1900 mA: 48 min")
+ok(omb.estimate([], END, 40, True, -50.0, 3800) is None and omb.estimate([], END, 80, True, 500.0, 3800, 80) is None, "no time to full while it drains or is at the limit")
+AC = os.path.join(TMP, "acc")
+os.makedirs(AC)
+ca = dict(c, STATE_DIR=AC, RUN_DIR=os.path.join(TMP, "norun"))
+with open(os.path.join(AC, "charges.jsonl"), "w") as f:
+    f.write(omb.dump({"t0": END - 20000, "t1": END - 12000, "cap0": 20, "cap1": 100, "mAh": 1, "pts": [[i * 100, 20 + i, 1, 1, None] for i in range(81)]}))
+with open(os.path.join(AC, "rollups.jsonl"), "w") as f:
+    for i in range(10):
+        f.write(omb.dump({"t0": END - 11000 + i * 900, "t1": END - 10100 + i * 900, "awake_s": 900, "susp_s": 0, "dis_s": 900, "cap0": 100 - 2 * i, "cap1": 98 - 2 * i,
+                          "meas": {"int_mAh": 76, "cap_drop": 2}, "events": []}))
+with open(os.path.join(AC, "predictions.jsonl"), "w") as f:
+    f.write(omb.dump({"t0": END - 20000, "t1": END - 20000, "cap": 20, "k": "full", "s": 8800, "goal": 100, "mA": 1}))
+    f.write(omb.dump({"t0": END - 11000, "t1": END - 11000, "cap": 100, "k": "left", "s": 36000, "rate": 1}))
+    f.write(omb.dump({"t0": END - 3000, "t1": END - 3000, "cap": 84, "k": "left", "s": 36000, "rate": 1}))
+a_ = omb.accuracy(ca)
+ok([(x["k"], x["real"], x["err"]) for x in a_["compared"]] == [("full", 8000, 0.1), ("left", 45000, -0.2)], "accuracy: 10 %% too long to full, 20 %% too short on battery, the short stretch isn't judged (%s)" % a_["compared"])
+w("/usr/share/omamobile/charge-limit.conf", "command=/usr/bin/x\n")
+w("/etc/omamobile/charge-limit", "80\n")
+w("/run/omamobile-charge-limit/state.json", '{"state": "holding", "note": "x"}')
+n_ = omb.battery_now(c)
+ok((n_["limit"], n_["can_limit"], n_["held"]) == (80, True, True), "the charge limit and that it is being held")
+w("/etc/omamobile/charge-once", "")
+ok(omb.battery_now(c)["limit"] is None, "to 100 % this once: no limit")
+for f in ("/usr/share/omamobile/charge-limit.conf", "/etc/omamobile/charge-limit", "/run/omamobile-charge-limit/state.json", "/etc/omamobile/charge-once"):
+    os.unlink(FAKE + f)
+
 mo = omb.timeline(cl, 720.0, 14400)
 ok(len(json.dumps(mo, separators=(",", ":"))) < 400000 and mo["buckets"], "timeline: 30 days")
 
@@ -492,7 +610,7 @@ ok(j["drain"]["unaccounted_mAh"] is not None, "unaccounted = measured - estimate
 ok(abs(sum(c_["pct"] for c_ in j["components"]) - 100) < 2 or j["drain"]["measured_mAh"] > j["drain"]["estimated_mAh"],
    "component percentages are of max(measured, estimated)")
 for sub in (["summary"], ["summary", "--since", "boot"], ["apps"], ["components"], ["wakeups"], ["sessions"], ["procs", "-H", "6"],
-            ["now"], ["now", "--json"], ["timeline"], ["timeline", "-H", "168", "--bucket", "3600", "--before", "168", "--json"], ["status"], ["profile"], ["profile", "show"], ["sample"]):
+            ["now"], ["now", "--json"], ["timeline"], ["timeline", "-H", "168", "--bucket", "3600", "--before", "168", "--json"], ["status"], ["charges"], ["charges", "--json"], ["accuracy"], ["accuracy", "--json"], ["profile"], ["profile", "show"], ["sample"]):
     rc, out, err = cli(*sub)
     ok(rc == 0 and out.strip(), "CLI %s (%s)" % (" ".join(sub), (out.strip().splitlines() or [""])[0][:90]))
 rc, out, _ = cli("summary", "-H", "48")
