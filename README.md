@@ -23,7 +23,8 @@ It is device-agnostic. Per-device power profiles live in `share/profiles/<dt-com
 
 ## Overhead and disk writes
 
-- **RAM-first.** Each sample updates an in-memory window. A copy of the window goes to `/run/omamobile-battery-stats/current.json` (tmpfs), so the CLI sees the last minutes. The disk gets **one compact JSON line** (under 1-2 KB) in `/var/lib/mobile-os/battery-stats/rollups.jsonl` every `ROLLUP_INTERVAL` (900 s). It also writes one on plug/unplug, before suspend (at most once per `SUSPEND_FLUSH_MIN_GAP`, 300 s, via the `system-sleep` hook), and at shutdown. That is about 100-150 KB a day. The file rotates at 2 MiB and two old files are kept, which is weeks of history.
+- **RAM-first.** Each sample updates an in-memory window. A copy of the window goes to `/run/omamobile-battery-stats/current.json` (tmpfs), so the CLI sees the last minutes. The disk gets **one compact JSON line** (under 1-2 KB) in `/var/lib/mobile-os/battery-stats/rollups.jsonl` every `ROLLUP_INTERVAL` (900 s; `ROLLUP_INTERVAL_SCREEN_ON`, 300 s, while the screen is on). It also writes one on plug/unplug, before suspend (at most once per `SUSPEND_FLUSH_MIN_GAP`, 300 s, via the `system-sleep` hook), and at shutdown. That is about 150-300 KB a day. After 7 days it is merged into steps of an hour in `history.jsonl`, and those into days in `days.jsonl`, which makes a year quick to read. Every time on the cable is one line in `charges.jsonl` with its whole curve. Everything is kept until all files together reach 50 MB; then the oldest 10 MB of hours and days go, and nothing else is ever deleted (a made-up year is about 21 MB). Never by date: one row recorded with a wrong clock would make everything else look too old. Files are appended to or replaced whole, and hours on their way into the history are in `moving.json`, so a power cut costs at most the last few minutes (15 minutes of a running charge); on a full disk the daemon goes on and writes when there is room.
+- **Predictions are checked.** The daemon notes what it says about time left and time to full (`predictions.jsonl`, every 10 minutes at most), and `omamobile-battery accuracy` compares that with what happened.
 - **CPU.** One sample costs about 28-31 ms of CPU on the phones (~360 processes, timed read-only on both on 2026-12-19). That is about **0.10-0.11% of one core** at 30 s with the screen on, and **0.03%** at 120 s with it off. The daemon also records its own CPU time in each rollup (`omamobile-battery status`).
 - **No wakelock.** The daemon sleeps on `CLOCK_MONOTONIC`, so it never wakes a suspended phone. After resume it accounts the suspended time from the clocks.
 
@@ -37,6 +38,7 @@ omamobile-battery apps|components|wakeups [-n 20]
 omamobile-battery sessions              plug / unplug / full events
 omamobile-battery now                   reading right now
 omamobile-battery <any of the above> --json
+omamobile-battery timeline [-H 24] [--bucket 3600] [--before 24]   JSON for the battery page
 omamobile-battery status                daemon, profile, measured overhead
 omamobile-battery profile               profile in use and where it came from
 sudo omamobile-battery profile extract --device -o /etc/omamobile/battery-stats/profile.json
@@ -64,6 +66,22 @@ This is meant for a quickshell / Omarchy system-monitor page. Every field is pla
 ```
 
 `pct` is the share of the larger of measured and estimated energy. A rate is `null` until there is enough data for it (30 min for %/h, 10 min for mA).
+
+### Timeline (`omamobile-battery timeline`, schema `omamobile-battery-timeline/1`)
+
+What the Battery tab of the system monitor draws. `-H` is the range, `--bucket` merges rollups into steps of that many seconds, `--before` adds totals for that many hours in front of the range.
+
+```
+{ "from", "to", "capacity_mAh", "running", "now": { as in --json, plus "discharging", "flow_mA" (+ = charging) },
+  "level":  [[time, %, sure]],            sure = 0: worked out from plug events (rollups older than 0.2.0)
+  "bands":  { "screen" | "sleep" | "charge": [[from, to, sure]] },
+  "parts": [id], "apps": [[id, kind]], "wakes": [name],
+  "buckets": [ { "t0", "t1", "bat" (share of time on battery), "mAh", "drop", "in" (mAh charged), "on", "awake", "susp", "sok", "sfail",
+                 "p": [[part, mAh, s]], "a": [[app, mAh, cpu s, gpu s, cpu s with the screen off]], "w": [[wake, wakeups, activations, ms]] } ],
+  "before": [[t0, t1, mAh, drop, screen on s]], "events": [[event, time, %]] }
+```
+
+Time on the charger isn't battery use: `p` and `a` leave it out. The direction comes from the sign of the current, not from the gauge's status, which some kernels get wrong; the driver's sign is learned while no cable is in.
 
 ## Power profiles
 
@@ -109,6 +127,9 @@ Older trackers (`battery-care.service` with `mobile-os-battery`, or `omamobile-s
 /usr/lib/systemd/system-sleep/omamobile-battery-stats   flush before suspend (rate-limited)
 /usr/share/omamobile-battery-stats/profiles/*.json      power profiles by DT compatible
 /etc/omamobile/battery-stats.conf                        settings (all optional)
-/var/lib/mobile-os/battery-stats/rollups.jsonl          history (0644)
+/var/lib/mobile-os/battery-stats/rollups.jsonl          the last 7 days in full detail (0644)
+/var/lib/mobile-os/battery-stats/history.jsonl, days.jsonl  a year by the hour, and by the day
+/var/lib/mobile-os/battery-stats/charges.jsonl, charge-now.json  every charge, and the running one
+/var/lib/mobile-os/battery-stats/predictions.jsonl      what it said about time left and time to full
 /run/omamobile-battery-stats/current.json               the live RAM window (0644)
 ```
