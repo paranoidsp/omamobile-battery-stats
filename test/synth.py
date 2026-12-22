@@ -69,13 +69,13 @@ def main(argv):
             susp = max(0.0, (dt - on) * rng.uniform(.75, .95)) if load < .3 else 0.0
             awake = dt - susp
             use = load * rng.uniform(.75, 1.3)
-            comp = {"screen": on * (85 + 205 * .45), "cpu": awake * 150 * use, "cpu_awake": awake * 8, "suspend": susp * 5,
-                    "gpu": on * 130 * use, "wifi": dt * 8 * .6 + awake * 8 * use, "cell": dt * 2 + awake * 22 * use, "bt": dt * 2}
+            comp = {"screen": on * (85 + 205 * .45), "cpu": awake * 95 * use, "cpu_awake": awake * 8, "suspend": susp * 5,
+                    "gpu": on * 95 * use, "wifi": dt * 8 * .6 + awake * 8 * use, "cell": dt * 2 + awake * 22 * use, "bt": dt * 2}
             if load == 1.2:
                 comp["audio"] = awake * 37
             comp = {k: v / 3600 for k, v in comp.items() if v}
             est = sum(comp.values())
-            meas = est * rng.uniform(1.35, 1.75)
+            meas = est * rng.uniform(1.6, 2.0)
             r = {"v": 1, "t0": int(t), "t1": int(t + dt), "awake_s": round(awake, 1), "susp_s": round(susp, 1),
                  "plug_s": dt if plug else 0.0, "dis_s": 0.0 if plug else dt, "chg_s": 0.0, "chg_mAh": 0.0,
                  "meas": {"int_mAh": 0.0, "cc_mAh": None, "cap_drop": 0}, "events": [], "self_cpu_s": .9}
