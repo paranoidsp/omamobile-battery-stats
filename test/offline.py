@@ -512,6 +512,13 @@ for key_, default_, lo_, hi_ in (("HISTORY_MAX_MB", 50, 50, 1000), ("HISTORY_PRU
            "", "x", "0", "-1", "-50", "5 MB", "1e9", "nan", "20.5", "\u0665\u0660", str(lo_ - 1), str(hi_ + 1))),
        "%s: %d to %d, anything else is %d and is logged" % (key_, lo_, hi_, default_))
 ok(omb.odd_settings(omb.DEFAULTS) == [], "nothing to log about the defaults")
+with open(hist_, "w") as f:
+    f.writelines('{"t0":%d,"p":"%s"}\n' % (1700000000 + i * 3600, "x" * 100000) for i in range(700))
+for most_, stays_ in (("500", True), ("5000", True), ("500MB", True), ("", True), ("50", False)):
+    was_ = os.path.getsize(hist_)
+    omb.prune(dict(cl, HISTORY_MAX_MB=most_))
+    ok((os.path.getsize(hist_) == was_) == stays_, "70 MB of history with the limit at '%s': %s" % (most_, "all stays" if stays_ else "the oldest goes"))
+os.unlink(hist_)
 CF = os.path.join(TMP, "conf")
 os.makedirs(CF)
 omb.CONF_PATH, omb.USER_CONF_PATH = os.path.join(CF, "b.conf"), os.path.join(CF, "b.settings.conf")
@@ -655,6 +662,9 @@ said_ = {(m, s): maps_(m, s) for m in (0, 30, 60, 120) for s in (1.0, 0.77)}
 ok(all(2.2 < said_[m, s][0] < 2.9 and said_[m, s][1] == 1800 for m in (30, 60, 120) for s in (1.0, 0.77)),
    "maps after a quiet day: from half an hour on it says what is left, also when the battery holds less than its profile (%s)" % said_)
 ok(said_[0, 1.0][0] > 45 and said_[0, 1.0][1] == 10800, "a quiet day: one per cent more or less in half an hour changes nothing")
+night_ = {m: omb.estimate([(0, 28800, True, 4.0, 0, 4)] + [(28800 + i * 300, 29100 + i * 300, True, 20 / 12, 0, 1 + (i % 3 > 0)) for i in range(m // 5)],
+                          28800 + m * 60, 50, False, -900.0, 3800)["s"] / 3600 for m in (10, 20, 30, 40)}
+ok(night_[10] < 8 and night_[20] < 4 and night_[30] < 2.7 and night_[40] < 2.7, "maps after a night asleep, which is one row: %s" % night_)
 ok(omb.estimate([row_(END - 600, True, 2.0)], END, 60, False, -300.0, 3800) is None, "ten minutes on battery are too little to tell")
 e_ = omb.estimate([], END, 40, True, 1900.0, 3800, 80)
 ok(e_ == {"k": "full", "s": 2880, "goal": 80, "mA": 1900}, "40 to a limit of 80 % at 1900 mA: 48 min")

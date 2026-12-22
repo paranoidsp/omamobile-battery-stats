@@ -15,6 +15,8 @@
   omamobile-battery accuracy [-H HOURS] [--json]
                                  how good "time left" and "time to full" were, against what happened
   omamobile-battery status                daemon, profile, data files, measured overhead
+  omamobile-battery tune [--dry-run | --reset]
+                                 learn from past charges and use (a timer does it every two days)
   omamobile-battery config get | set NAME VALUE | reset NAME
                                  how much is kept and how often it measures (JSON), as in the Settings app
   omamobile-battery flush                 ask the daemon to write its RAM window to disk now
@@ -35,13 +37,15 @@ Test hooks: OMB_ROOT, OMB_STATE_DIR, OMB_RUN_DIR, OMB_CONF, OMB_SHARE.
 """
 import glob
 import json
+import math
 import os
 import re
 import signal
 import sys
 import time
+import zlib
 
-VERSION = "0.2.1"
+VERSION = "0.3.0"
 SCHEMA = "omamobile-battery-stats/1"
 TIMELINE_SCHEMA = "omamobile-battery-timeline/1"
 ROOT = os.environ.get("OMB_ROOT", "")
@@ -103,7 +107,8 @@ def setting(c, k):
 
 
 def odd_settings(c):
-    return ["%s=%s can't be used, taking %s: a whole number from %d to %d" % (k, c.get(k), DEFAULTS[k], lo, hi)
+    return ["%s=%s can't be used, taking %s: a whole number from %d to %d" % (
+                k, c.get(k), hi if k == "HISTORY_MAX_MB" else DEFAULTS[k], lo, hi)
             for k, (_name, lo, hi) in RANGES.items() if not in_range(k, c.get(k))]
 
 
@@ -1421,6 +1426,7 @@ class ChargeLog:
 
 
 PACE_S, PACE_BACK_S = 3 * 3600, 12 * 3600       # time left: the last 3 hours on battery, from the last 12
+USUAL_MOST = 1.5                                # ... the usual use can make it this much longer, no more
 HEAVY_S, HEAVY_DROP = 1800, 5                   # ... and the last half hour, by the level once that went down 5 %
 
 
@@ -1441,22 +1447,32 @@ def heavy_pace(pace, t):
     for a, b, bat, pct, _in, *level in reversed(pace):
         if secs >= HEAVY_S or t - b > PACE_BACK_S:
             break
-        if bat:
-            use += pct
-            drop += sum(level)
-            secs += b - a
+        if bat and b > a:                        # of the oldest only what fills the half hour: it can be a whole night
+            part = min(1.0, (HEAVY_S - secs) / (b - a))
+            use += pct * part
+            drop += sum(level) * part
+            secs += (b - a) * part
     if secs < HEAVY_S * 0.9:
         return 0.0, secs
     return max(use, drop if drop >= HEAVY_DROP else 0.0) * 3600 / secs, secs
 
 
-def charge_secs(level, goal, capacity, ma):
-    """Seconds from `level` to `goal`. A lithium cell takes a steady current to about 80 %, then less and less, to a
-    tenth of it at the end. A current measured above 80 % is already a reduced one, so it is scaled back first."""
+def charge_secs(level, goal, capacity, ma, taper=None):
+    """Seconds from `level` to `goal`. taper: the most this battery was seen to take from TAPER_FROM on, in mA; the
+    charger may give less, and then that counts. Without it (not learned yet): a lithium cell takes a steady current to
+    about 80 %, then less and less, to a tenth of it at the end. A current measured above 80 % is already a reduced one,
+    so it is scaled back first."""
     def share(x):
         return 1.0 if x <= 80 else max(0.1, 1 - (x - 80) / 20.0 * 0.9)
     if not capacity or ma is None or ma <= 0 or goal <= level:
         return None
+    if taper:
+        secs, x = 0.0, float(level)
+        while x < goal:
+            most = min([ma] + [m for a, m in zip(TAPER_FROM, taper, strict=True) if x >= a])
+            secs += min(1.0, goal - x) / 100 * capacity / max(20.0, most) * 3600
+            x += 1
+        return secs
     top, secs, x = ma / share(level), 0.0, float(level)
     while x < goal:
         secs += min(1.0, goal - x) / 100 * capacity / (top * share(x + 0.5)) * 3600
@@ -1464,11 +1480,12 @@ def charge_secs(level, goal, capacity, ma):
     return secs
 
 
-def estimate(pace, t, level, plug, ma, capacity, limit=None):
+def estimate(pace, t, level, plug, ma, capacity, limit=None, tuned=None):
     """What the battery page says at the top: {"k": "left", "s": seconds, "rate": % an hour, "secs": seconds on battery
     it rests on}, {"k": "full", "s", "goal", "mA"}, or None when it can't be told. `pace`: pace_row()s in order."""
     if level is None:
         return None
+    tuned = tuned or FACTORY
     if not plug:
         use = weight = secs = 0.0
         for a, b, bat, pct, _in, *_level in reversed(pace):
@@ -1482,10 +1499,17 @@ def estimate(pace, t, level, plug, ma, capacity, limit=None):
             secs += b - a
         if secs < 1200 or use <= 0:
             return None
-        rate, heavy = use * 3600 / weight, heavy_pace(pace, t)
+        recent = use * 3600 / weight
+        rate = recent
+        if tuned["usual"]:                       # never much more than the last hours alone say: a day of maps is not usual
+            rate = max(tuned["recent"] * recent + (1 - tuned["recent"]) * tuned["usual"], recent / USUAL_MOST)
+        heavy = heavy_pace(pace, t)
         if heavy[0] > rate * 1.05:
             rate, secs = heavy
-        return {"k": "left", "s": round(level / rate * 3600), "rate": round(rate, 3), "secs": round(secs)}
+        out = {"k": "left", "s": round(level / rate * 3600), "rate": round(rate, 3), "secs": round(secs)}
+        if tuned["usual"] and tuned["recent"] < 1 and rate != heavy[0]:
+            out["usual"] = round(1 - tuned["recent"], 2)         # how much of it is the usual use
+        return out
     goal = limit or 100
     if ma is None or ma <= 5 or level >= goal:
         return None
@@ -1496,8 +1520,293 @@ def estimate(pace, t, level, plug, ma, capacity, limit=None):
         mah += put
         secs += b - a
     mean = (mah * 3600 / secs + ma) / 2 if secs >= 300 else ma
-    left = charge_secs(level, goal, capacity, mean) if mean >= 100 else None
+    left = None
+    if mean >= 100:
+        left = charge_secs(level, goal, (capacity or 0) * tuned["cap_in"], mean, tuned["taper"])
     return None if left is None else {"k": "full", "s": round(left), "goal": goal, "mA": round(mean)}
+
+
+# ---------------------------------------------------------------- estimates that learn from this phone
+# `tune` runs every two days from a timer. It learns from two thirds of the charges and stretches on battery of the last
+# 90 days, and takes the new values only if they would have foretold the other third better.
+
+TAPER_FROM = (80, 85, 90, 95, 98)
+FACTORY = {"cap_out": 1.0,          # what a full battery gives, against the profile's capacity, as this gauge counts it
+           "cap_in": 1.0,           # what filling it takes, the same way
+           "recent": 1.0,           # time left: how much the last hours count; the rest is the usual use
+           "usual": None,           # % an hour on battery, over weeks
+           "taper": None}           # charge_secs()
+TUNE_DAYS, TUNE_STEP, TUNE_GAIN = 90, 0.2, 0.05  # look back; most a value moves in one run; error that must go, as a share
+STRETCH = 10                        # % of the battery that make a stretch to learn from
+
+
+def number(x, lo, hi):
+    return isinstance(x, (int, float)) and not isinstance(x, bool) and lo <= x <= hi
+
+
+def good_tuning(v, capacity):
+    """v if every value is possible, else what the package came with: a broken file must not matter."""
+    try:
+        good = (number(v["cap_out"], 0.4, 1.3) and number(v["cap_in"], 0.4, 1.3) and number(v["recent"], 0, 1)
+                and (v["usual"] is None or number(v["usual"], 0.1, 60))
+                and (v["taper"] is None or (len(v["taper"]) == len(TAPER_FROM)
+                                            and all(number(x, 0.01 * capacity, 2 * capacity) for x in v["taper"]))))
+    except (KeyError, TypeError):
+        good = False
+    return {k: v[k] for k in FACTORY} if good else dict(FACTORY)
+
+
+def tuning_file(c):
+    try:
+        with open(os.path.join(c["STATE_DIR"], "tuning.json")) as f:
+            v = json.load(f)
+        return v if isinstance(v, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def gauge_name(src):
+    return os.path.basename(src.battery) if src.battery else None
+
+
+def load_tuning(c, src, capacity):
+    """Learned values count for the gauge they were learned with: another one counts the same battery differently. The
+    capacities are shares of the profile's: when that is corrected, they are taken over in mAh."""
+    v = tuning_file(c)
+    if v.get("gauge") != gauge_name(src) or not number(capacity, 1, 1e6) or not number(v.get("capacity"), 1, 1e6):
+        return dict(FACTORY)
+    values = good_tuning(v.get("values"), v["capacity"])
+    if v["capacity"] == capacity or values == FACTORY:
+        return values
+    for k in ("cap_in", "cap_out"):
+        if values[k] != 1:                       # 1: not learned, so the new capacity counts as it is
+            values[k] = round(min(1.3, max(0.4, values[k] * v["capacity"] / capacity)), 3)
+    return good_tuning(values, capacity)
+
+
+def median(x):
+    x = sorted(x)
+    return (x[(len(x) - 1) // 2] + x[len(x) // 2]) / 2 if x else None
+
+
+def off(said, real):
+    """How far off, the same for half and for double."""
+    return abs(math.log(said / real))
+
+
+def charge_cases(charges):
+    out = []
+    for r in charges:
+        try:
+            q = [x for x in r["pts"] if x[1] is not None and x[2] is not None]
+            if (len(q) >= 4 and q[-1][1] - q[0][1] >= 10 and q[-1][0] - q[0][0] >= 1200
+                    and r["mAh"] > 0 and r["cap1"] - r["cap0"] >= 10
+                    and all(a[0] < b[0] and a[1] <= b[1] for a, b in zip(q, q[1:], strict=False))
+                    and sum(x[2] > 50 for x in q) > 0.9 * len(q)):
+                out.append(dict(r, pts=q))
+        except (KeyError, TypeError, IndexError):
+            continue
+    return out
+
+
+def learn_full(cases, capacity):
+    """(cap_in, taper) from charges."""
+    ratio = median([r["mAh"] * 100.0 / (r["cap1"] - r["cap0"]) / capacity for r in cases])
+    taper = []
+    steady = [median([x[2] for x in r["pts"] if x[1] < 80]) for r in cases]
+    for lo, hi in zip(TAPER_FROM, TAPER_FROM[1:] + (101,), strict=True):
+        less, same = [], []
+        for r, top in zip(cases, steady, strict=True):
+            here = [x[2] for x in r["pts"] if lo <= x[1] < hi]
+            if here and top:
+                m = sum(here) / len(here)
+                (less if m < 0.9 * top else same).append(m)
+        taper.append(median(less) if len(less) >= 2 else max(same) if same else None)
+    top = median([x for x in steady if x])
+    if top is None or taper[0] is None or taper[1] is None:
+        return ratio, None                       # hardly ever charged beyond 80 %
+    for i, lo in enumerate(TAPER_FROM):
+        if taper[i] is None:                     # not seen: as charge_secs() assumes it
+            taper[i] = top * max(0.1, 1 - (lo + 1.5 - 80) / 20.0 * 0.9)
+        taper[i] = round(min(taper[max(0, i - 1)], max(taper[i], 0.02 * capacity)))
+    return ratio, taper
+
+
+def full_error(r, capacity, v):
+    """What `v` would have said during this charge, every 10 %, about when it reaches its last level."""
+    q, end, errs, last = r["pts"], r["pts"][-1], [], None
+    for i, x in enumerate(q):
+        if (last is None or x[1] >= last + 10) and end[1] - x[1] >= 5 and end[0] - x[0] >= 600:
+            last = x[1]
+            near = [y[2] for y in q[:i + 1] if x[0] - y[0] <= 900]
+            said = charge_secs(x[1], end[1], capacity * v["cap_in"], sum(near) / len(near), v["taper"])
+            if said:
+                errs.append(off(said, end[0] - x[0]))
+    return sum(errs) / len(errs) if errs else None
+
+
+def used(rows, key="cap_drop"):
+    return sum(r["meas"].get(key) or 0 for r in rows)
+
+
+def lasted(rows):
+    return sum(r["t1"] - r["t0"] for r in rows)
+
+
+def sound(r):
+    """Can this row be learned from? One odd row must not stop the learning until it is 90 days old."""
+    m = r.get("meas")
+    return (number(r.get("t0"), 0, 1e11) and number(r.get("t1"), r["t0"], 1e11) and isinstance(m, dict)
+            and all(number(r.get(k, 0), 0, 1e9) for k in ("awake_s", "susp_s", "dis_s", "plug_s", "chg_mAh"))
+            and all(m.get(k) is None or number(m[k], -1e6, 1e6) for k in ("int_mAh", "cc_mAh", "cap_drop")))
+
+
+def left_cases(rows):
+    """Stretches on battery of about STRETCH %: (rows of the 12 hours before, rows)."""
+    out, a = [], None
+    for i, r in enumerate(rows):
+        if on_battery(r) < 0.5:
+            a = None
+            continue
+        if a is None or not -60 < r["t0"] - rows[i - 1]["t1"] < 900:
+            a = i
+        g = rows[a:i + 1]
+        if used(g) >= STRETCH:
+            if lasted(g) >= 1800 and used(g, "int_mAh") > 0:
+                out.append(([x for x in rows[max(0, a - 300):a] if x["t1"] >= rows[a]["t0"] - PACE_BACK_S], g))
+            a = None
+    return out
+
+
+def left_error(case, capacity, v):
+    """What `v` would have said at the start of the stretch, about how long it lasts."""
+    before, g = case
+    e = estimate([pace_row(r, capacity * v["cap_out"]) for r in before], g[0]["t0"], 50, False, None, capacity, None, v)
+    return off(used(g) / e["rate"] * 3600, lasted(g)) if e else None
+
+
+def learn_left(cases, capacity):
+    """(cap_out, usual, recent) from stretches on battery."""
+    out = median([used(g, "int_mAh") * 100.0 / used(g) / capacity for _b, g in cases])
+    usual = sum(used(g) for _b, g in cases) * 3600.0 / sum(lasted(g) for _b, g in cases)
+
+    def wrong(recent):
+        return mean_error([left_error(x, capacity, {"cap_out": out, "usual": usual, "recent": recent}) for x in cases])
+    return out, usual, min((1.0, 0.75, 0.5, 0.25, 0.0), key=wrong)
+
+
+def mean_error(errs):
+    errs = [e for e in errs if e is not None]
+    return sum(errs) / len(errs) if errs else 9.9
+
+
+def step(old, new, share=TUNE_STEP):
+    return new if old is None or new is None else min(old * (1 + share), max(old * (1 - share), new))
+
+
+def group(case):
+    """A charge stands for itself; stretches on battery of one day are alike, so they stay together."""
+    return int(case["t0"]) if isinstance(case, dict) else case[1][0]["t0"] // 86400
+
+
+def held_out(case):
+    """A third of the charges and of the days on battery is never learned from, in no run: it is the test."""
+    return zlib.crc32(b"%d" % group(case)) % 3 == 0
+
+
+def tune(c, prof, src, now):
+    """One run. Returns what goes into tuning.json and the lines for tuning.jsonl."""
+    capacity, file, gauge = prof.capacity(), tuning_file(c), gauge_name(src)
+    since = file.get("since", 0) if file.get("gauge") == gauge else (0 if not file else int(now))
+    have = load_tuning(c, src, capacity)
+    values, log = dict(have), []
+    start = max(since if number(since, 0, 1e10) else 0, now - TUNE_DAYS * 86400)
+    charges = charge_cases([r for r in load_charges(c, start) if not r.get("running") and start <= r["t0"] and r["t1"] <= now])
+    rows = [r for r in load_rollups(c, start)[0] if sound(r) and start <= r["t0"] < r["t1"] <= now + 60]
+    for part, cases, error in (("full", charges, full_error), ("left", left_cases(rows), left_error)):
+        cases = [x for x in cases if error(x, capacity, FACTORY) is not None] if capacity else []
+        test = [x for x in cases if held_out(x)]
+        train = [x for x in cases if not held_out(x)]
+        line = {"t": int(now), "part": part, "learned_from": len(train), "tested_on": len(test)}
+        log.append(line)
+        groups = [len({group(x) for x in y}) for y in (train, test)]
+        if len(train) < 6 or len(test) < 3 or part == "left" and (groups[0] < 5 or groups[1] < 2):
+            line["result"] = "too little data"
+            continue
+        new = dict(values)
+        if part == "full":
+            ratio, taper = learn_full(train, capacity)
+            new["cap_in"] = round(step(have["cap_in"], ratio), 3)
+            if have["taper"] and taper:
+                taper = [round(step(a, b)) for a, b in zip(have["taper"], taper, strict=True)]
+            # with the curve as it was, or with what was seen: a battery can be smaller and still behave as assumed
+            new = min((dict(new, taper=x) for x in (have["taper"], taper or have["taper"])),
+                      key=lambda v: mean_error([full_error(x, capacity, v) for x in train]))
+        else:
+            out, usual, recent = learn_left(train, capacity)
+            new.update(cap_out=round(step(have["cap_out"], out), 3), usual=round(step(have["usual"], usual), 2),
+                       recent=round(min(have["recent"] + 0.25, max(have["recent"] - 0.25, recent)), 2))
+        keys = ("cap_in", "taper") if part == "full" else ("cap_out", "usual", "recent")
+        plain = dict(values, **{k: FACTORY[k] for k in keys})
+        errs = {n: [error(x, capacity, v) for x in test] for n, v in (("have", have), ("new", new), ("plain", plain))}
+        mean = {n: mean_error(e) for n, e in errs.items()}
+        for k, n in (("before_pct", "have"), ("after_pct", "new"), ("untuned_pct", "plain")):
+            line[k] = round(100 * (math.exp(mean[n]) - 1), 1)
+        line["tried"] = {k: new[k] for k in keys}
+        better = sum(a < b for a, b in zip(errs["new"], errs["have"], strict=True)) * 2 >= len(test)
+        if good_tuning(new, capacity) != new:
+            pick, line["result"] = have, "kept: impossible values"
+        elif mean["new"] < mean["have"] * (1 - TUNE_GAIN) and better:
+            pick, line["result"] = new, "new values"
+        else:
+            pick, line["result"] = have, "kept: not better"
+        if pick is not plain and mean["plain"] < mean["new" if pick is new else "have"] * (1 - TUNE_GAIN):
+            pick, line["result"] = plain, "back to untuned: it was better"
+        values.update({k: pick[k] for k in keys})
+    out = {"v": 1, "t": int(now), "gauge": gauge, "capacity": capacity, "since": since, "values": values}
+    if values != have:
+        out["before"] = have
+    elif isinstance(file.get("before"), dict) and file.get("gauge") == gauge:
+        out["before"] = file["before"]
+    return out, log
+
+
+def cmd_tune(c, args):
+    """tune [--scheduled | --dry-run | --reset]"""
+    prof, src, now = load_profile(c)[0], Sources(c), clocks()[0]
+    path = os.path.join(c["STATE_DIR"], "tuning.json")
+    if args not in ([], ["--scheduled"], ["--dry-run"], ["--reset"]):
+        print("usage: omamobile-battery tune [--scheduled | --dry-run | --reset]", file=sys.stderr)
+        return 2
+    if args == ["--reset"]:
+        old = tuning_file(c)
+        old.update(v=1, t=int(now), gauge=gauge_name(src), capacity=prof.capacity(), since=int(now), values=FACTORY)
+        replace_file(path, [dump(old)])
+        print("back to the values of the package; learning starts anew")
+        return 0
+    if args == ["--scheduled"]:
+        last, level = tuning_file(c).get("t", 0), rdi(src.battery + "/capacity") if src.battery else None
+        if number(last, 0, now) and now - last < 44 * 3600:
+            print("not due yet")
+            return 0
+        if not any(rd(d + "/online") == "1" for d in src.chargers) and (level is None or level < 30):
+            print("battery low, tomorrow then")
+            return 0
+    try:
+        new, log = tune(c, prof, src, now)
+    except (ArithmeticError, AttributeError, KeyError, IndexError, TypeError, ValueError) as e:
+        print("omamobile-battery: nothing changed, the history can't be learned from: %r" % e, file=sys.stderr)
+        return 0
+    for x in log:
+        data = " (learned from %d, tested on %d others)" % (x["learned_from"], x["tested_on"])
+        print({"full": "time to full", "left": "time left"}[x["part"]] + ": " + x["result"] + data)
+        if "after_pct" in x:
+            print("  typically off by %.0f %% before, %.0f %% with new values, %.0f %% untuned; tried %s" % (
+                x["before_pct"], x["after_pct"], x["untuned_pct"], dump(x["tried"]).strip()))
+    if args != ["--dry-run"]:
+        append_lines(os.path.join(c["STATE_DIR"], "tuning.jsonl"), [dump(x) for x in log])
+        replace_file(path, [dump(new)])
+    return 0
 
 
 # ---------------------------------------------------------------- daemon
@@ -1510,12 +1819,16 @@ class Daemon:
         self.acc = Accountant(self.prof, self.src)
         self.acc.dir = Direction(os.path.join(c["STATE_DIR"], "current-sign"))
         self.charge = ChargeLog(c)
+        self.tuned = load_tuning(c, self.src, self.prof.capacity())
         self.pace = []                           # the last hours, for the estimate
         self.last_pred = 0.0
         self.flush_req = False
         self.stop_req = False
         self.last_disk = 0.0
         self.boot_id = (rd(P("/proc/sys/kernel/random/boot_id")) or "")[:8]
+
+    def full(self):
+        return (self.prof.capacity() or 0) * self.tuned["cap_out"]
 
     def write_rollup(self, w):
         sd = self.c["STATE_DIR"]
@@ -1538,7 +1851,7 @@ class Daemon:
         if 0 <= t - self.last_pred < 590:
             return
         limit = charge_limit(self.src)[0] if plug else None
-        e = estimate(self.pace, t, bat.get("cap"), plug, self.acc.dir.charging_ma(bat, plug), self.prof.capacity(), limit)
+        e = estimate(self.pace, t, bat.get("cap"), plug, self.acc.dir.charging_ma(bat, plug), self.prof.capacity(), limit, self.tuned)
         if e:
             self.last_pred = t
             try:
@@ -1572,12 +1885,13 @@ class Daemon:
                 return st.st_ino, st.st_mtime_ns, st.st_size
             except OSError:
                 return None
-        now = [stamp(p) for p in (CONF_PATH, USER_CONF_PATH)]
+        now = [stamp(p) for p in (CONF_PATH, USER_CONF_PATH, os.path.join(self.c["STATE_DIR"], "tuning.json"))]
         if not first:
             if now == self.conf_stamp:
                 return
             new = conf()
             self.c.update((k, new[k]) for k in RANGES)
+            self.tuned = load_tuning(self.c, self.src, self.prof.capacity())
         self.conf_stamp = now
         for why in odd_settings(self.c):
             print("omamobile-battery: " + why, file=sys.stderr)
@@ -1591,7 +1905,8 @@ class Daemon:
         self.acc.gpu.discover(prev["procs"].keys(), full=True)
         gprev = self.acc.gpu.read()
         w = new_window(prev["wall"])
-        self.pace = [pace_row(r, self.prof.capacity()) for p in detail_paths(self.c) for r in read_rows(p, prev["wall"] - PACE_BACK_S)]
+        recent = [r for p in detail_paths(self.c) for r in read_rows(p, prev["wall"] - PACE_BACK_S)]
+        self.pace = [pace_row(r, self.full()) for r in recent]
         wake_prev, susp_prev = wakeup_snapshot(self.src.wakeup), suspend_stats()
         cpu0 = sum(os.times()[:2])
         last_roll = prev["mono"]
@@ -1658,7 +1973,7 @@ class Daemon:
                 self.charge.save()
                 try:
                     self.write_rollup(w)
-                    self.pace.append(pace_row(w, self.prof.capacity()))
+                    self.pace.append(pace_row(w, self.full()))
                     self.predict(cur)
                     w = new_window(cur["wall"])
                 except OSError as e:             # a full disk: go on with the same window, the next try writes both
@@ -1880,6 +2195,8 @@ def prune(c):
     names = ("history.jsonl", "days.jsonl", "rollups.jsonl", "charges.jsonl", "predictions.jsonl")
     paths = [p for p in (os.path.join(c["STATE_DIR"], n) for n in names) if os.path.exists(p)]
     most, step = (setting(c, k) * 1_000_000 for k in ("HISTORY_MAX_MB", "HISTORY_PRUNE_MB"))
+    if not in_range("HISTORY_MAX_MB", c.get("HISTORY_MAX_MB")):
+        most = RANGES["HISTORY_MAX_MB"][2] * 1_000_000        # a typo in a raised limit: keep what is there until it's put right
     over = sum(os.path.getsize(p) for p in paths) - most
     if over < 0:
         return
@@ -2302,8 +2619,12 @@ def timeline(c, hours=24.0, bucket=0, before=0.0, top=40):
     now = battery_now(c)
     if now:
         near = rows if hours <= 60 * 24 and hours >= 12 else load_rollups(c, end - PACE_BACK_S)[0]
-        now["est"] = estimate([pace_row(r, prof.capacity()) for r in near], end, now["capacity"], now["plugged"], now["flow_mA"],
-                              prof.capacity(), now["limit"])
+        tuned = load_tuning(c, Sources(c), prof.capacity())
+        pace = [pace_row(r, (prof.capacity() or 0) * tuned["cap_out"]) for r in near]
+        now["est"] = estimate(pace, end, now["capacity"], now["plugged"], now["flow_mA"],
+                              prof.capacity(), now["limit"], tuned)
+        now["full_mAh"] = round((prof.capacity() or 0) * tuned["cap_in"])      # what a charge takes, and TAPER_FROM's currents,
+        now["taper"] = [list(x) for x in zip(TAPER_FROM, tuned["taper"], strict=True)] if tuned["taper"] else None   # for the page
     lv = levels(rows, (now or {}).get("capacity") if live else None)
     old = [r for r in rows if r["t1"] <= start]
     rows = [r for r in rows if r["t1"] > start]
@@ -2530,6 +2851,11 @@ def cmd_status(c):
         c["STATE_DIR"], len([r for r in rows if r is not (live or {}).get("window")]), sum(files.values()) / 1e6,
         setting(c, "HISTORY_MAX_MB"),
         ", ".join("%s %d kB" % (n.split(".")[0], v / 1000) for n, v in files.items()) or "no files"))
+    learned = tuning_file(c)
+    if learned.get("values"):
+        v = load_tuning(c, Sources(c), prof.capacity())
+        what = "as the package has it" if v == FACTORY else "learned from this phone " + dump(v).strip()
+        print("forecast: %s; last looked at %s" % (what, time.strftime("%F %H:%M", time.localtime(learned.get("t", 0)))))
     if live:
         up = live["uptime_mono_s"] - live["started_mono_s"]
         running = os.path.exists(P("/proc/%s" % live.get("pid")))
@@ -2667,6 +2993,8 @@ def main(argv):
     rest = argv[1:] if argv and not argv[0].startswith("-") else argv
     if cmd == "profile":
         return cmd_profile(c, rest)
+    if cmd == "tune":
+        return cmd_tune(c, rest)
     if cmd == "config":
         return cmd_config(c, rest)
     hours, since, top, js = None, None, 10, False

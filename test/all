@@ -12,9 +12,9 @@ tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 bash -n install || fail "install parses"
 bash -n test/all || fail "test/all parses"
 sh -n vendor/systemd/system-sleep/omamobile-battery-stats || fail "sleep hook parses"
-python3 -c 'import ast,sys; [ast.parse(open(f).read(), f) for f in sys.argv[1:]]' bin/omamobile-battery test/offline.py test/data-loss.py test/synth.py test/settings.py test/measure \
+python3 -c 'import ast,sys; [ast.parse(open(f).read(), f) for f in sys.argv[1:]]' bin/omamobile-battery test/offline.py test/data-loss.py test/synth.py test/settings.py test/tuning.py test/heavy-load.py test/measure \
   || fail "python parses"
-for f in bin/omamobile-battery install test/all test/offline.py test/data-loss.py test/synth.py test/settings.py test/measure etc/battery-stats.conf PKGBUILD \
+for f in bin/omamobile-battery install test/all test/offline.py test/data-loss.py test/synth.py test/settings.py test/tuning.py test/heavy-load.py test/measure etc/battery-stats.conf PKGBUILD \
          vendor/systemd/system/*.service vendor/systemd/system-sleep/omamobile-battery-stats omamobile-battery-stats.install; do
   grep -c 'SPDX-License-Identifier: MIT' "$f" >/dev/null || fail "$f has no SPDX header"
 done
@@ -28,7 +28,7 @@ if command -v shellcheck >/dev/null; then
   pass "shellcheck"
 fi
 if command -v ruff >/dev/null; then
-  ruff check --quiet --isolated --line-length 140 --select E,F,W,B --per-file-ignores 'test/*:E501' bin/omamobile-battery test/offline.py test/data-loss.py test/synth.py test/settings.py test/measure || fail "ruff"
+  ruff check --quiet --isolated --line-length 140 --select E,F,W,B --per-file-ignores 'test/*:E501' bin/omamobile-battery test/offline.py test/data-loss.py test/synth.py test/settings.py test/tuning.py test/heavy-load.py test/measure || fail "ruff"
   pass "ruff"
 fi
 
@@ -51,7 +51,7 @@ grep -c '^ExecStart=/usr/bin/omamobile-battery daemon$' "$r/usr/lib/systemd/syst
 grep -c '^StateDirectory=mobile-os/battery-stats$' "$r/usr/lib/systemd/system/omamobile-battery-stats.service" >/dev/null || fail "unit owns its state dir"
 pass "install stages the layout"
 if command -v systemd-analyze >/dev/null; then
-  out=$(SYSTEMD_LOG_LEVEL=err systemd-analyze verify --root="$r" --man=no "$r/usr/lib/systemd/system/omamobile-battery-stats.service" 2>&1 \
+  out=$(SYSTEMD_LOG_LEVEL=err systemd-analyze verify --root="$r" --man=no "$r"/usr/lib/systemd/system/omamobile-battery-*.{service,timer} 2>&1 \
     | grep -v -E 'is not executable|not found|Unit .* not found' || true)
   [[ -z $out ]] || fail "systemd-analyze verify: $out"
   pass "systemd-analyze verify"
@@ -67,4 +67,8 @@ pass "wrong clock, full disk, power cut: ${out##*$'\n'}"
 out=$(python3 test/settings.py) || fail "rows in Settings: $(grep '^not ok' <<<"$out")"
 [[ -f $r/usr/share/omamobile/settings.d/50-battery-history.toml && -f $r/usr/share/omamobile/settings-root.d/50-battery-history.conf ]] || fail "rows in Settings are installed"
 pass "rows in Settings: same defaults and ranges in the app, the root action and the recorder"
+out=$(python3 -I test/heavy-load.py) || fail "time left under a heavy load: $(grep '^not ok' <<<"$out")"
+pass "time left under a heavy load: after a quiet day, a night asleep, a restart, a moment on the cable"
+out=$(python3 -I test/tuning.py "$r/usr/bin/omamobile-battery" 1) || fail "the forecast learns: $(grep '^not ok' <<<"$out")"
+pass "${out##*$'\n'}"
 python3 -I test/offline.py "$r"
