@@ -225,8 +225,9 @@ plan = {}
 # samples 1-40: screen on (20 min); 41: screen off; 45: 600 s suspend; 50: plug in; 52: unplug at 95%
 plan[40] = lambda: setattr(ph, "screen", False)
 plan[45] = lambda: ph.suspend(600)
-plan[50] = lambda: (setattr(ph, "plug", True), setattr(ph, "status", "Charging"))
-plan[52] = lambda: (setattr(ph, "plug", False), setattr(ph, "status", "Discharging"), setattr(ph, "cap", 95))
+plan[50] = lambda: (setattr(ph, "plug", True), setattr(ph, "status", "Discharging"), setattr(ph, "ua", -1500000))
+plan[52] = lambda: (setattr(ph, "plug", False), setattr(ph, "status", "Discharging"), setattr(ph, "cap", 95),
+                    setattr(ph, "ua", 400000))
 fake_t = {"slept": 0.0}
 
 
@@ -237,7 +238,7 @@ def fake_sleep(secs):
     if fake_t["slept"] >= interval - 1e-6:
         fake_t["slept"] = 0.0
         step["n"] += 1
-        if step["n"] % 4 == 0 and ph.status == "Discharging":
+        if step["n"] % 4 == 0 and not ph.plug:
             ph.cap -= 1
         if step["n"] == 20:
             ph.add(1400, "pacman", 500, "/system.slice/pacman-sync.service", ["pacman"])
@@ -293,6 +294,109 @@ ok(tot["scr"]["on_s"] > 0 and tot["scr"]["off_s"] >= 600, "screen on/off time sp
     tot["scr"]["on_s"], tot["scr"]["off_s"]))
 ok(all(len(json.dumps(r)) < 6000 for r in lines), "rollups compact (max %d bytes)" % max(len(json.dumps(r)) for r in lines))
 
+# ------------------------------------------------------------------ which way the current flows
+
+
+def way(ua, plug, status, seen=()):
+    """Direction after `seen` readings without a cable; then (discharging?, signed mA) for this one."""
+    dr = omb.Direction()
+    for x in seen:
+        dr.learn({"ua": x}, False)
+    return dr.discharging({"ua": ua, "status": status}, plug), dr.charging_ma({"ua": ua, "status": status}, plug)
+
+
+# kernels up to r17: the status is the wrong way round when the charger's own is unknown; from v0.5.7 it is right
+for kern, st_out, st_in in (("r17", "Charging", "Discharging"), ("r1901", "Discharging", "Charging")):
+    ok(way(-400000, False, st_out) == (True, -400.0), kern + ": off the cable = discharging, whatever the status says")
+    ok(way(1500000, True, st_in) == (False, 1500.0), kern + ": on the cable with current going in = charging")
+    ok(way(-134000, True, st_in) == (True, -134.0), kern + ": on a weak cable with current going out = discharging")
+ok(way(-1500000, True, "Unknown", seen=[400000] * 4) == (False, 1500.0), "a driver with the opposite sign is learned off the cable")
+ok(way(1500000, True, "Unknown", seen=[-400000] * 4 + [300000]) == (False, 1500.0), "one odd reading doesn't flip the sign")
+ok(way(None, True, "Discharging") == (True, None) and way(None, True, "Charging") == (False, None), "no current: the status is all there is")
+ok(open(os.path.join(STATE, "current-sign")).read() == "-1", "the learned sign is kept for the next start")
+ok(omb.Direction(os.path.join(STATE, "current-sign")).charging_ma({"ua": -1500000}, True) == 1500.0, "... and used")
+
+# the scripted day: its driver has the opposite sign and its status is wrong on the cable
+ok(tot["chg_s"] == 240 and tot["chg_mAh"] > 50, "charging measured from the current (%.0f s, %.0f mAh)" % (tot["chg_s"], tot["chg_mAh"]))
+ok(all(min(r["dis_s"], r["chg_s"]) <= 120 for r in lines), "a rollup ends when charging starts or stops, one sample late at most (%s)" % [
+    (r["dis_s"], r["chg_s"]) for r in lines])
+ok(abs(tot["dis_s"] + tot["chg_s"] - tot["awake_s"] - tot["susp_s"]) < 1, "every second is charging or discharging")
+for r in lines:
+    ends = [e[0] + e[1] for e in r["trk"]]
+    if abs(ends[-1] - r["awake_s"] - r["susp_s"]) > 3 or any(abs(a - b[0]) > 2 for a, b in zip(ends, r["trk"][1:], strict=False)):
+        ok(False, "the level track covers its rollup without holes: %s" % r["trk"])
+ok(True, "the level track covers each rollup without holes")
+ok(any(e[3] & omb.T_SLEEP for r in lines for e in r["trk"]) and any(e[3] & omb.T_SCREEN for r in lines for e in r["trk"]),
+   "the track knows sleep and screen")
+ok(lines[0]["cap0"] == 90 and lines[-1]["cap1"] == ph.cap, "levels at both ends of the record")
+ok(all(e[4] <= e[1] + 0.2 for r in lines for e in r["apps"].values()) and tot["apps"]["osk-guard"][4] > 0, "processor time with the screen off")
+
+# ------------------------------------------------------------------ flat battery, wrong clock
+
+SAFE = os.path.join(TMP, "flat")
+os.makedirs(SAFE)
+with open(os.path.join(SAFE, "rollups.jsonl"), "w") as f:
+    f.write(json.dumps(lines[0]) + "\n" + json.dumps(lines[1])[:200])
+c2 = dict(c, STATE_DIR=SAFE)
+d2 = omb.Daemon(c2)
+d2.write_rollup(omb.new_window(1.8e9))
+got, _ = omb.load_rollups(dict(c2, RUN_DIR=os.path.join(TMP, "norun")))
+ok(len(got) == 2, "half a line left by a flat battery costs only itself")
+# rotation: at least 4 days stay
+ok(int(c["ROLLUP_MAX_BYTES"]) * int(c["ROLLUP_KEEP"]) > 4 * 3000 * 200, "history on disk covers more than 4 busy days")
+
+ph.wall0 -= 40 * 365 * 86400            # the clock starts in the past
+c3 = dict(c, STATE_DIR=os.path.join(TMP, "clock"), RUN_DIR=os.path.join(TMP, "clockrun"))
+ph.flush()
+step["n"], fake_t["slept"] = 0, 0.0
+plan.clear()
+plan[3] = lambda: setattr(ph, "wall0", ph.wall0 + 40 * 365 * 86400)
+omb.Daemon(c3).run(max_samples=6, sleep=fake_sleep)
+r = [json.loads(x) for x in open(os.path.join(c3["STATE_DIR"], "rollups.jsonl"))]
+ok(all(abs((x["t1"] - x["t0"]) - x["awake_s"] - x["susp_s"]) < 3 for x in r) and r[0]["t0"] > 1.79e9, "a clock set late moves the window along (%s)" % [
+    (x["t0"], x["t1"]) for x in r])
+
+# ------------------------------------------------------------------ the battery page's data
+
+SYN = os.path.join(TMP, "syn")
+END = 1789659720
+lvl = subprocess.run([sys.executable, "-I", os.path.join(os.path.dirname(os.path.abspath(__file__)), "synth.py"), SYN, "--end", str(END)],
+                     capture_output=True, text=True, check=True, env=dict(os.environ, TZ="UTC")).stdout.strip()
+clock0 = omb.clocks
+omb.clocks = lambda: (END, 1000.0, 1000.0)
+ct = dict(c, STATE_DIR=SYN, RUN_DIR=os.path.join(TMP, "norun"))
+t = omb.timeline(ct, 24.0, 0, 24.0)
+raw = [r for r in omb.load_rollups(ct)[0] if r["t1"] > END - 86400]
+ok(t["schema"] == "omamobile-battery-timeline/1" and t["to"] - t["from"] == 86400, "timeline: a day")
+ok(sum(b["drop"] for b in t["buckets"]) == sum(r["meas"]["cap_drop"] for r in raw), "timeline: no drop lost or counted twice")
+known = sum(x[1] for b in t["buckets"] for x in b.get("p", []))
+ok(abs(known - sum(sum(r["comp"].values()) * omb.on_battery(r) for r in raw)) < 1, "timeline: the parts add up, without the time on the charger")
+split = sum(x[1] for b in t["buckets"] for x in b.get("a", []))
+cg = sum((r["comp"].get("cpu", 0) + r["comp"].get("gpu", 0)) * omb.on_battery(r) for r in raw)
+ok(abs(split - cg) < 0.03 * cg, "timeline: the apps add up to processor and graphics (%.0f, %.0f mAh)" % (split, cg))
+ok(t["level"][-1][1] == int(lvl) and all(0 <= x[1] <= 100 for x in t["level"]), "timeline: ends at the last level, %s%%" % lvl)
+ok(all(a[0] <= b[0] for a, b in zip(t["level"], t["level"][1:], strict=False)), "timeline: levels in order")
+ok(all(b <= a for band in t["bands"].values() for (_x, b, _s), (a, _y, _z) in zip(band, band[1:], strict=False)), "timeline: bands don't overlap")
+ok(t["before"] and all(x[1] <= t["from"] for x in t["before"]), "timeline: the day before, totals only")
+wk = omb.timeline(ct, 168.0, 3600)
+ok(len(wk["buckets"]) < 220 and len(json.dumps(wk)) < 300000, "timeline: a week in hours (%d steps, %d kB)" % (
+    len(wk["buckets"]), len(json.dumps(wk, separators=(",", ":"))) // 1000))
+# rollups from before 0.2.0 have no levels, and their status could be wrong
+legacy = os.path.join(TMP, "legacy")
+os.makedirs(legacy)
+with open(os.path.join(legacy, "rollups.jsonl"), "w") as f:
+    for i, (plug, drop, ev) in enumerate([(0, 3, []), (0, 5, []), (900, 0, [["plug", END - 5400, 70]]), (900, 1, []),
+                                          (0, 4, [["unplug", END - 3600, 90]])]):
+        f.write(json.dumps({"v": 1, "t0": END - 7200 + i * 900, "t1": END - 6300 + i * 900, "awake_s": 900.0, "susp_s": 0.0, "plug_s": plug,
+                            "scr": {"on_s": 0, "off_s": 900}, "meas": {"int_mAh": 30.0, "cc_mAh": None, "cap_drop": drop},
+                            "comp": {"cpu": 5.0}, "comp_s": {}, "apps": {"x": ["app", 1.0, 0.0, 5.0]}, "wake": {}, "susp": {}, "events": ev}) + "\n")
+t = omb.timeline(dict(ct, STATE_DIR=legacy), 24.0)
+ok([b["bat"] for b in t["buckets"]] == [1, 1, 0, 0, 1], "0.1 rollups: on the cable isn't battery use, even where they claim a drain")
+ok(t["level"][0][1] == 78 and any(p[1] == 70 for p in t["level"]) and not any(p[2] for p in t["level"]), "0.1 rollups: levels worked out from the plug events (%s)" % t["level"])
+empty = omb.timeline(dict(ct, STATE_DIR=os.path.join(TMP, "nothing")), 24.0)
+ok(empty["buckets"] == [] and empty["level"] == [], "timeline without any history")
+omb.clocks = clock0
+
 # ------------------------------------------------------------------ CLI against the fake root
 
 
@@ -316,7 +420,7 @@ ok(j["drain"]["unaccounted_mAh"] is not None, "unaccounted = measured - estimate
 ok(abs(sum(c_["pct"] for c_ in j["components"]) - 100) < 2 or j["drain"]["measured_mAh"] > j["drain"]["estimated_mAh"],
    "component percentages are of max(measured, estimated)")
 for sub in (["summary"], ["summary", "--since", "boot"], ["apps"], ["components"], ["wakeups"], ["sessions"], ["procs", "-H", "6"],
-            ["now"], ["now", "--json"], ["status"], ["profile"], ["profile", "show"], ["sample"]):
+            ["now"], ["now", "--json"], ["timeline"], ["timeline", "-H", "168", "--bucket", "3600", "--before", "168", "--json"], ["status"], ["profile"], ["profile", "show"], ["sample"]):
     rc, out, err = cli(*sub)
     ok(rc == 0 and out.strip(), "CLI %s (%s)" % (" ".join(sub), (out.strip().splitlines() or [""])[0][:90]))
 rc, out, _ = cli("summary", "-H", "48")

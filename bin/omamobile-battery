@@ -890,7 +890,7 @@ class Direction:
 
     def __init__(self, path=None):
         self.path = path
-        self.votes = 0       # > 0: discharging is negative
+        self.votes = 2       # > 0: discharging is negative. A single odd reading (just after a plug) can't flip it
         v = rd(path) if path else None
         if v in ("1", "-1"):
             self.votes = 3 * int(v)
@@ -901,8 +901,11 @@ class Direction:
             return
         was = self.votes
         self.votes = max(-6, min(6, self.votes + (1 if ua < 0 else -1)))
-        if self.path and self.votes and (was > 0) != (self.votes > 0):
+        if self.votes == 0:
+            self.votes = -1 if was > 0 else 1
+        if self.path and (was > 0) != (self.votes > 0):
             try:
+                os.makedirs(os.path.dirname(self.path), exist_ok=True)
                 with open(self.path, "w") as f:
                     f.write("1" if self.votes > 0 else "-1")
             except OSError:
@@ -915,7 +918,7 @@ class Direction:
             return None
         if not plug:
             return -abs(ua) / 1000.0
-        return (ua if self.votes >= 0 else -ua) / 1000.0
+        return (ua if self.votes > 0 else -ua) / 1000.0
 
     def discharging(self, bat, plug):
         if not plug:
@@ -1278,8 +1281,12 @@ class Daemon:
         rec["boot"] = self.boot_id
         rec["profile"] = self.prof.name
         line = json.dumps(rec, separators=(",", ":")) + "\n"
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o644)
         try:
+            # a battery that ran flat can leave half a line: end it, or this one would be lost with it
+            size = os.fstat(fd).st_size
+            if size and os.pread(fd, 1, size - 1) != b"\n":
+                line = "\n" + line
             os.write(fd, line.encode())
             os.fsync(fd)
         finally:
@@ -1317,6 +1324,7 @@ class Daemon:
         last_roll = prev["mono"]
         last_plug = prev.get("plug")
         last_dis = None
+        last_maint = prev["mono"]
         if self.prof_path is None:
             print("omamobile-battery: no power profile found; energy estimates are 0", file=sys.stderr)
         n = 0
@@ -1333,6 +1341,12 @@ class Daemon:
             self.acc.gpu.discover(live)
             gcur = self.acc.gpu.read()
             self.acc.interval(prev, cur, w, gprev, gcur)
+            # The clock was set (it is wrong after a flat battery until the network corrects it): move the window along.
+            jump = (cur["wall"] - prev["wall"]) - (cur["boot"] - prev["boot"])
+            if abs(jump) > 5:
+                w["t0"] += jump
+                for e in w["events"]:
+                    e[1] = int(e[1] + jump)
             plug = cur.get("plug")
             event = None
             if plug != last_plug:
@@ -1345,7 +1359,8 @@ class Daemon:
             dis = self.acc.dir.discharging(cur.get("bat") or {}, plug)
             turned = last_dis is not None and dis != last_dis and cur["mono"] - last_roll >= 120
             last_dis = dis
-            every = float(self.c["ROLLUP_INTERVAL_SCREEN_ON" if cur.get("screen") else "ROLLUP_INTERVAL"])
+            low = dis and ((cur.get("bat") or {}).get("cap") or 100) <= 5         # it may be gone before the next one
+            every = 300.0 if low else float(self.c["ROLLUP_INTERVAL_SCREEN_ON" if cur.get("screen") else "ROLLUP_INTERVAL"])
             roll = (cur["mono"] - last_roll >= every or event or turned or self.stop_req
                     or (self.flush_req and time.monotonic() - self.last_disk >= float(self.c["SUSPEND_FLUSH_MIN_GAP"]))
                     or (self.flush_req and self.flush_force))
@@ -1369,7 +1384,9 @@ class Daemon:
                     print("omamobile-battery: cannot write rollup: %s" % e, file=sys.stderr)
                 w = new_window(cur["wall"])
                 last_roll = cur["mono"]
-                self.labeler_maintenance(live)
+                if cur["mono"] - last_maint >= float(self.c["ROLLUP_INTERVAL"]) - 60:
+                    last_maint = cur["mono"]
+                    self.labeler_maintenance(live)
             self.flush_req = False
             self.flush_force = False
             self.write_live(w, cur)
@@ -1451,7 +1468,7 @@ def merge(rows):
     tot["t1"] = rows[-1]["t1"] if rows else 0
     tot["meas"]["cc_mAh"] = None
     for r in rows:
-        for k in ("awake_s", "susp_s", "plug_s", "self_cpu_s"):
+        for k in ("awake_s", "susp_s", "plug_s", "self_cpu_s", "dis_s", "chg_s", "chg_mAh"):
             tot[k] += r.get(k, 0)
         for k, v in r.get("scr", {}).items():
             tot["scr"][k] = tot["scr"].get(k, 0) + v
@@ -1488,9 +1505,7 @@ def battery_now(c):
     on, bright = screen_state(src)
     plug = any(rd(d + "/online") == "1" for d in src.chargers)
     way = Direction(os.path.join(c["STATE_DIR"], "current-sign"))
-    way.path = None                          # reading only: the daemon keeps the file
     bat = {"ua": ua, "status": st}
-    way.learn(bat, plug)
     flow = way.charging_ma(bat, plug)
     return {"capacity": rdi(b + "/capacity"), "status": st,
             "current_mA": None if ua is None else round(ua / 1000.0, 1),
@@ -1671,7 +1686,9 @@ def timeline(c, hours=24.0, bucket=0, before=0.0, top=40):
     end = clocks()[0]
     start = end - hours * 3600
     rows, live = load_rollups(c, start - before * 3600)
-    rows = [r for r in rows if r.get("t1", 0) > r.get("t0", 0) > 1.5e9 and r["t0"] <= end + 60]
+    rows = [r for r in rows if r.get("t1", 0) > r.get("t0", 0) and r["t1"] > 1.7e9 and r["t0"] <= end + 60]
+    for r in rows:                       # a window that began before the clock was right
+        r["t0"] = max(r["t0"], int(r["t1"] - r.get("awake_s", 0) - r.get("susp_s", 0) - 60))
     now = battery_now(c)
     lv = levels(rows, (now or {}).get("capacity") if live else None)
     old = [r for r in rows if r["t1"] <= start]
