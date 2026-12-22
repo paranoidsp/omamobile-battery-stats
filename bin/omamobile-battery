@@ -524,6 +524,26 @@ def read_stat_cpus():
     return out
 
 
+def read_cgroups():
+    """cgroup path -> CPU time its own processes used so far (us), those that have ended included."""
+    total, root = {}, P("/sys/fs/cgroup")
+    for d, subs, files in os.walk(root):
+        if d == root or "cpu.stat" not in files:
+            continue
+        for line in (rd(d + "/cpu.stat") or "").splitlines():
+            if line.startswith("usage_usec "):
+                total[d[len(root):]] = int(line.split()[1])
+                break
+    own = dict(total)
+    for cg, us in total.items():
+        up = cg.rsplit("/", 1)[0]
+        while up and up not in own:
+            up = up.rsplit("/", 1)[0]
+        if up:
+            own[up] -= us
+    return own
+
+
 def read_tis(path):
     out = {}
     try:
@@ -612,7 +632,7 @@ def screen_state(src):
 def snapshot(src):
     wall, mono, boot = clocks()
     s = {"wall": wall, "mono": mono, "boot": boot, "cpus": read_stat_cpus(),
-         "tis": [read_tis(p["path"]) for p in src.policies], "procs": read_procs()}
+         "tis": [read_tis(p["path"]) for p in src.policies], "procs": read_procs(), "cgs": read_cgroups()}
     b = src.battery
     if b:
         s["bat"] = {"cap": rdi(b + "/capacity"), "status": rd(b + "/status"), "ua": rdi(b + "/current_now"),
@@ -947,10 +967,36 @@ class Accountant:
             e[2] += m
         attributed = sum(e[2] for e in per.values())
         rest = cpu_total - attributed
+        # Processes that started and ended between two samples (a script that runs `sleep` and `pgrep` every second)
+        # are in no process list, but their cgroup has counted them: charge them to the unit that ran them.
+        rest_ticks = max(0, sum(cl_busy_j.values()) - tot_ticks)
+        if rest > 0.01 and rest_ticks > 0:
+            live = {}
+            for pid, comm, start, ppid, d, ci in rows:
+                cg = self.labeler.cache.get((pid, start), ("", "", ""))[2]
+                live[cg] = live.get(cg, 0) + d
+            gone = {}
+            for cg, us in b.get("cgs", {}).items():
+                if cg not in a.get("cgs", {}):
+                    continue
+                t = (us - a["cgs"][cg]) * HZ / 1e6 - live.get(cg, 0)
+                if t >= 2:                           # less is rounding
+                    gone[cg] = t
+            scale = min(1.0, rest_ticks / sum(gone.values())) if gone else 0
+            per_tick = rest / rest_ticks
+            for cg, t in gone.items():
+                kind, lab = label_cgroup(cg)
+                if cg in self.labeler.cg_web:
+                    kind, lab = "app", self.labeler.cg_web[cg]
+                e = per.setdefault(lab, [kind, 0, 0.0, 0, 0.0])
+                e[1] += t * scale
+                e[2] += t * scale * per_tick
+                rest -= t * scale * per_tick
+                rest_ticks -= t * scale
         if rest > 0.01:
             e = per.setdefault("kernel (irq, exited)", ["kernel", 0, 0.0, 0, 0.0])
             e[2] += rest
-            e[1] += max(0, sum(cl_busy_j.values()) - tot_ticks)
+            e[1] += rest_ticks
 
         # base: awake but idle, and suspended
         mas["cpu_awake"] = awake * prof.awake_ma

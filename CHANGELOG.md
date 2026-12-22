@@ -5,7 +5,8 @@ final `-1`). Features raise the middle number, fixes the last.
 
 ## 0.1.1 (unreleased)
 
-- New version numbering; nothing else changes from 0.1.0-2.
+- New version numbering.
+- Background scripts are charged for the short commands they run. Before, that time was shown as "kernel (irq, exited)".
 
 ## 0.1.0-2 (2026-12-21)
 

@@ -168,6 +168,12 @@ class Phone:
         for i in range(8):
             self.cpu_tot[i] += self.HZ * s
             self.cpu_busy[i] = min(self.cpu_busy[i], self.cpu_tot[i])
+        # a script that keeps running short commands: 8 ticks/s nobody sees in a process list, only in its cgroup
+        self.cpu_busy[2] += 8 * s
+        self.ghost_us = getattr(self, "ghost_us", 5_000_000) + int(8 * s * 1e6 / self.HZ)
+        svc = "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service"
+        w(svc + "/cpu.stat", "usage_usec %d\nuser_usec 0\n" % (self.ghost_us + 1000))
+        w(svc + "/app.slice/osk-guard.service/cpu.stat", "usage_usec %d\nuser_usec 0\n" % self.ghost_us)
         hi = 0.7 if self.screen else 0.0
         for cl in self.tis:
             fl, fh = sorted(cl)
@@ -262,6 +268,13 @@ ok(comp["suspend"] - 600 * 5 / 3600 < 0.01, "suspend energy = 600 s x 5 mA")
 apps = tot["apps"]
 ok("web:music.youtube.com" in apps, "Chromium --app web app grouped by cgroup (renderer+gpu-process): %s" % sorted(apps))
 ok(apps["web:music.youtube.com"][2] > 0, "web app has GPU time from DRM fdinfo (%.1f s)" % apps["web:music.youtube.com"][2])
+g = apps.get("osk-guard", ["", 0, 0, 0])
+ok(g[0] == "user-service" and g[1] > 60, "short-lived processes are charged to the unit that ran them (%s)" % g)
+ex = apps.get("kernel (irq, exited)", ["", 0, 0, 0])
+ok(ex[1] < g[1], "... and no longer sit in 'kernel (irq, exited)' (%.0f s left, %.0f s charged)" % (ex[1], g[1]))
+ok("user@1000" not in apps, "a parent cgroup is not charged for its children")
+ok(omb.label_cgroup("/a/app-Hyprland-com.anthropic.Claude-e2899c2a.scope") == ("app", "com.anthropic.Claude"),
+   "an app the phone shell starts is labelled by its name")
 ok("foot" in apps and apps["foot"][0] == "app", "uwsm app-Hyprland-foot@<id>.service -> app 'foot'")
 ok("NetworkManager" in apps and apps["NetworkManager"][0] == "system-service", "system service labelled")
 ok("kernel" in apps, "kernel threads grouped")
