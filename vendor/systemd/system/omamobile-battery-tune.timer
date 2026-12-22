@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: MIT
+# Every day, because a day with a low battery is skipped; the command itself keeps two days between two runs.
+# It never wakes a sleeping phone: a run that was missed comes after the next wake or start.
+[Unit]
+Description=Battery forecast: learn from the last charges, every two days
+
+[Timer]
+OnCalendar=*-*-* 04:30
+Persistent=true
+RandomizedDelaySec=20min
+
+[Install]
+WantedBy=timers.target

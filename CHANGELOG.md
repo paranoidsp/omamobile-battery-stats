@@ -3,6 +3,12 @@
 What changes for someone using the phone, newest first. A version is what `pacman -Q` shows (without the
 final `-1`). Features raise the middle number, fixes the last.
 
+## 0.3.0 (unreleased)
+
+- Time left and time to full learn from this phone: how much its battery really holds, how fast it takes the last part of a charge, and how you usually use it. It looks every two days, on the phone itself. New values are only used if they would have been better on charges and days it did not learn from; otherwise the old ones stay.
+- `omamobile-battery tune --dry-run` shows what it would change and how far off the estimates are; `sudo omamobile-battery tune --reset` starts again.
+- A raised history limit with a typo in it no longer falls back to 50 MB and deletes the rest.
+
 ## 0.2.0 (unreleased)
 
 - Keeps the battery level over time, with when the screen was on, when the phone slept and when it charged: this is what the new Battery tab in the system monitor draws.
