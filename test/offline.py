@@ -513,7 +513,9 @@ ok(len(omb.dump(yr)) < 950000 and yr["level"][0][0] < END - 355 * 86400 and yr["
 ok(all(a[0] <= b[0] for a, b in zip(yr["level"], yr["level"][1:], strict=False)), "timeline: a year's levels in order")
 ok(len(charges) > 380 and all(x["pts"][0][1] == x["cap0"] and x["pts"] == sorted(x["pts"]) and x["cap1"] >= x["cap0"] for x in charges), "every charge has its curve")
 deep = max(charges, key=lambda x: x["cap1"] - x["cap0"])
-ok(len({p[1] for p in deep["pts"]}) >= (deep["cap1"] - deep["cap0"]) * 0.8 and len(deep["pts"]) <= 600, "a charge from %d to %d%% has %d points" % (deep["cap0"], deep["cap1"], len(deep["pts"])))
+steps_ = list(zip(deep["pts"], deep["pts"][1:], strict=False))
+ok(len(deep["pts"]) <= 600 and max(b[1] - a[1] for a, b in steps_) <= 3 and max(b[0] - a[0] for a, b in steps_) <= 1020,
+   "a charge from %d to %d%% has %d points, no jump over 3 %% and no gap over 17 min" % (deep["cap0"], deep["cap1"], len(deep["pts"])))
 mah = (deep["cap1"] - deep["cap0"]) * 38.0
 ok(abs(deep["mAh"] - mah) < 0.1 * mah, "... and its charge: %.0f mAh for %.0f" % (deep["mAh"], mah))
 
@@ -572,6 +574,7 @@ with open(os.path.join(AC, "predictions.jsonl"), "w") as f:
     f.write(omb.dump({"t0": END - 3000, "t1": END - 3000, "cap": 84, "k": "left", "s": 36000, "rate": 1}))
 a_ = omb.accuracy(ca)
 ok([(x["k"], x["real"], x["err"]) for x in a_["compared"]] == [("full", 8000, 0.1), ("left", 45000, -0.2)], "accuracy: 10 %% too long to full, 20 %% too short on battery, the short stretch isn't judged (%s)" % a_["compared"])
+os.unlink(FAKE + "/sys/class/power_supply/pm8150b-charger/charge_control_end_threshold")
 w("/usr/share/omamobile/charge-limit.conf", "command=/usr/bin/x\n")
 w("/etc/omamobile/charge-limit", "80\n")
 w("/run/omamobile-charge-limit/state.json", '{"state": "holding", "note": "x"}')
