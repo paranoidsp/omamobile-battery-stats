@@ -34,6 +34,7 @@ OMB_RUN_DIR, OMB_CONF, OMB_SHARE.
 import glob
 import json
 import os
+import re
 import signal
 import sys
 import time
@@ -55,9 +56,8 @@ DEFAULTS = {
     "STATE_DIR": "/var/lib/mobile-os/battery-stats",
     "RUN_DIR": "/run/omamobile-battery-stats",
     "DETAIL_DAYS": "7",
-    "HISTORY_DAYS": "365",
     "DETAIL_MAX_BYTES": "4194304",
-    "HISTORY_MAX_BYTES": "20971520",
+    "HISTORY_MAX_BYTES": "33554432",
     "LOG_MAX_BYTES": "4194304",
     "APPS_PER_ROLLUP": "30",
     "WAKEUPS_PER_ROLLUP": "25",
@@ -1293,11 +1293,13 @@ class ChargeLog:
         self.path = os.path.join(c["STATE_DIR"], "charges.jsonl")
         self.now_path = os.path.join(c["STATE_DIR"], "charge-now.json")
         self.rec = None
+        self.wait = []                       # ended, but not in the file yet: the disk was full
         self.dirty = False
         try:
             with open(self.now_path) as f:
                 r = json.load(f)
-            if r["t0"] <= r["t1"] and r["pts"]:
+            self.wait = r.pop("wait", [])
+            if r and r["t0"] <= r["t1"] and r["pts"]:
                 self.rec = r
         except (OSError, ValueError, KeyError, TypeError):
             pass
@@ -1346,11 +1348,13 @@ class ChargeLog:
 
     def save(self):
         """Keep the running charge on disk. Not synced by itself: the rollup beside it is."""
-        if not self.rec or not self.dirty:
+        if self.wait:
+            self.flush()
+        if not self.dirty or not (self.rec or self.wait):
             return
         try:
             with open(self.now_path + ".tmp", "w") as f:
-                f.write(dump(self.rec))
+                f.write(dump(dict(self.rec or {}, **({"wait": self.wait} if self.wait else {}))))
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(self.now_path + ".tmp", self.now_path)
@@ -1362,12 +1366,25 @@ class ChargeLog:
         r, self.rec = self.rec, None
         if cut:
             r["cut"] = 1                                         # the end wasn't seen
+        if r["t1"] - r["t0"] >= 120:
+            self.wait.append(r)
+        self.flush()
+
+    def flush(self):
+        """Write what has ended. A record is let go only when it is in the file: on a full disk it waits for room.
+        One that is there already (a cut before charge-now.json was removed) is known by its start, not by its end:
+        the clock may have been ahead or behind."""
         try:
-            if r["t1"] - r["t0"] >= 120 and last_t1(self.path) < r["t1"]:
-                append_lines(self.path, [dump(r)])
-            if os.path.exists(self.now_path):
+            if self.wait:
+                there = {(x["t0"], x.get("cap0")) for x in read_rows(self.path)}
+                append_lines(self.path, [dump(x) for x in self.wait if (x["t0"], x.get("cap0")) not in there])
+                self.wait = []
+            if self.rec:
+                self.dirty = True                                # the next save drops what waited
+            elif os.path.exists(self.now_path):
                 os.unlink(self.now_path)
         except OSError as e:
+            self.dirty = True
             print("omamobile-battery: cannot write the charge: %s" % e, file=sys.stderr)
 
 
@@ -1458,7 +1475,7 @@ class Daemon:
         self.last_disk = time.monotonic()
         try:
             thin(self.c)
-        except (OSError, ValueError, KeyError) as e:
+        except (OSError, ValueError, KeyError, TypeError) as e:
             print("omamobile-battery: cannot thin out the history: %s" % e, file=sys.stderr)
 
     def predict(self, snap):
@@ -1622,12 +1639,14 @@ def seek_to(f, since_ts):
         f.readline()
 
 
-def read_rows(path, since_ts=0):
+def read_rows(path, since_ts=0, ordered=False):
+    """The rows that end at since_ts or later. ordered: the file is in order of time (history.jsonl, days.jsonl), so
+    the start can be looked up; the others are in the order they were written, which a wrong clock can mix up."""
     rows = []
     try:
         with open(path, "rb") as raw:
-            if since_ts:
-                seek_to(raw, since_ts)
+            if since_ts and ordered:
+                seek_to(raw, since_ts - 2 * 86400)
             f = (x.decode("utf-8", "replace") for x in raw)
             for line in f:
                 if since_ts:             # t1 is always near the start: skip old lines without parsing them
@@ -1649,6 +1668,13 @@ def detail_paths(c):
     sd = c["STATE_DIR"]                  # rollups.jsonl.N: rotated by versions before 0.2.0
     return sorted(glob.glob(os.path.join(sd, "rollups.jsonl.[0-9]*")), key=lambda p: -int(p.rsplit(".", 1)[1])) + [
         os.path.join(sd, "rollups.jsonl")]
+
+
+def detail_rows(c, since_ts=0):
+    """The rollups in full detail, as written. Rows can be in two files when a cut came while they were joined."""
+    paths = detail_paths(c)
+    rows = [r for p in paths for r in read_rows(p, since_ts)]
+    return list({dump(r): r for r in rows}.values()) if len(paths) > 1 and os.path.exists(paths[0]) else rows
 
 
 def coarse(rows, bucket=3600, step=0):
@@ -1699,19 +1725,12 @@ def dump(r):
     return json.dumps(r, separators=(",", ":")) + "\n"
 
 
-def replace_file(path, lines, limit):
-    """Write lines (the newest that fit into `limit` bytes) beside the file, then swap it in: a power cut leaves
-    either the old file or the new one."""
-    keep, size = [], 0
-    for line in reversed(lines):
-        size += len(line)
-        if size > limit:
-            break
-        keep.append(line)
+def replace_file(path, lines):
+    """Write lines beside the file, then swap it in: a power cut leaves either the old file or the new one."""
     tmp = path + ".tmp"
     try:
         with open(tmp, "w") as f:
-            f.writelines(reversed(keep))
+            f.writelines(lines)
             f.flush()
             os.fsync(f.fileno())
         os.chmod(tmp, 0o644)
@@ -1770,70 +1789,117 @@ def last_t1(path):
     return 0
 
 
-def expire(path, newest, days, limit):
-    """Drop what is older than `days` or doesn't fit. Only when a week's worth is due: the file is rewritten."""
+def expire(path, limit):
+    """The only place that deletes history: over `limit` bytes the first lines go, until 95 % of it is left. By size
+    alone, never by age: one row with a wrong clock would make everything else look too old."""
     try:
-        size = os.path.getsize(path)
+        if os.path.getsize(path) <= limit:
+            return
         with open(path, errors="replace") as f:
-            first = line_t1(f.readline())
-            if size <= limit and (first is None or newest - first < (days + 7) * 86400):
-                return
-            f.seek(0)
-            lines = [x for x in f if x.endswith("\n") and (line_t1(x) or 0) > newest - days * 86400]
+            lines = [x for x in f if x.endswith("\n")]
     except OSError:
         return
-    replace_file(path, lines, int(limit * 0.95))
+    size, i = 0, len(lines)
+    while i and size + len(lines[i - 1]) <= limit * 0.95:
+        i -= 1
+        size += len(lines[i])
+    replace_file(path, lines[i:])
+
+
+def utc_day(r):
+    return r["t0"] // 86400
+
+
+def moving(c, detail=None):
+    """(hours on their way into the history, whether they are out of the detail already); (None, False) if none are."""
+    try:
+        with open(os.path.join(c["STATE_DIR"], "moving.json")) as f:
+            m = json.load(f)
+    except FileNotFoundError:
+        return None, False
+    return m["rows"], m["last"] not in (detail_rows(c) if detail is None else detail)
+
+
+def add_history(path, rows):
+    """Put hours into the history, in order of time, leaving out the ones that a cut left there before."""
+    first = min(r["t0"] for r in rows)
+    near = read_rows(path, max(1, first - 86400), ordered=True)
+    there = {dump(r) for r in near}
+    new = sorted((r for r in rows if dump(r) not in there), key=lambda r: (r["t0"], r["t1"]))
+    if not new:
+        return
+    if not near or new[0]["t0"] >= near[-1]["t0"]:
+        append_lines(path, [dump(r) for r in new])
+    else:                                    # the clock was ahead before, or is behind now
+        replace_file(path, [dump(r) for r in sorted(read_rows(path) + new, key=lambda r: (r["t0"], r["t1"]))])
+
+
+def update_days(hist, daily, rows):
+    """Make the days anew that `rows` belong to, and any that are missing, from the hours."""
+    old = read_rows(daily)
+    todo = {utc_day(r) for r in rows}
+    with open(hist, errors="replace") as f:
+        starts = (re.search(r'"t0":(\d+)', x[:60]) for x in f)
+        todo |= {int(m.group(1)) // 86400 for m in starts if m} - {utc_day(r) for r in old}
+    hours = [r for r in read_rows(hist, max(1, min(todo) * 86400), ordered=True) if utc_day(r) in todo]
+    new = [r for r in old if utc_day(r) not in todo] + coarse(hours, 86400, 14400)
+    replace_file(daily, [dump(r) for r in sorted(new, key=lambda r: (r["t0"], r["t1"]))])
+
+
+def finish_move(c):
+    """The second half of thin(), again after a cut: every step can be repeated."""
+    rows, out = moving(c)
+    if rows is None:
+        return
+    if out and rows:
+        hist, daily = (os.path.join(c["STATE_DIR"], n) for n in ("history.jsonl", "days.jsonl"))
+        add_history(hist, rows)
+        update_days(hist, daily, rows)
+    os.unlink(os.path.join(c["STATE_DIR"], "moving.json"))
 
 
 def thin(c, force=False):
-    """Everything older than DETAIL_DAYS goes into history.jsonl in steps of an hour, and from there, as well, into
-    days.jsonl in steps of a day (UTC), which makes a year quick to read. Both are kept for HISTORY_DAYS.
-    Runs when a day's worth is due or the detail grew too big. The history is written first; rows that are in both
-    files after a power cut are counted once (load_rollups). Ages count from the newest row, not from the clock:
-    a wrong clock must not delete anything."""
+    """All but the last DETAIL_DAYS of recorded time goes into history.jsonl in steps of an hour, and from there, as
+    well, into days.jsonl in steps of a day (UTC), which makes a year quick to read. Runs when a day's worth is due or
+    the detail grew too big.
+    Nothing here trusts the clock, which can be years off after a flat battery: what moves is what was written first,
+    and rows are told apart by what is in them, not by their time. The hours are in moving.json from before they leave
+    the detail until they are in the history, so a cut or a full disk at any point loses nothing."""
     paths = detail_paths(c)
     main = paths[-1]
+    finish_move(c)
+    if len(paths) > 1:                           # rotated by versions before 0.2.0
+        replace_file(main, [dump(r) for r in detail_rows(c)])
+        for p in paths[:-1]:
+            os.unlink(p)
     limit, days = int(c["DETAIL_MAX_BYTES"]), float(c["DETAIL_DAYS"])
-    size = sum(os.path.getsize(p) for p in paths if os.path.exists(p))
-    first = None
     try:
-        with open(paths[0], errors="replace") as f:
+        size = os.path.getsize(main)
+        with open(main, errors="replace") as f:
             first = line_t1(f.readline())
     except OSError:
-        pass
-    newest = last_t1(main)
-    if not newest:
         return False
-    if not force and size <= limit and len(paths) == 1 and (first is None or newest - first < (days + 1) * 86400):
+    if not force and size <= limit and first is not None and 0 <= last_t1(main) - first < (days + 1) * 86400:
+        return False                             # a quick look only; what counts is the time recorded
+    rows = read_rows(main)
+    secs = [min(r["t1"] - r["t0"], 86400) for r in rows]
+    if not force and size <= limit and sum(secs) < (days + 1) * 86400:
         return False
-    hist, daily = (os.path.join(c["STATE_DIR"], n) for n in ("history.jsonl", "days.jsonl"))
-    done = last_t1(hist)
-    rows = sorted((r for p in paths for r in read_rows(p) if r["t1"] > done), key=lambda r: r["t0"])
-    cut = newest - days * 86400
-    room = limit * 0.75                          # far more than usual: less of it stays in detail
-    for r in reversed(rows):
-        room -= len(dump(r))
-        if room < 0:
-            cut = max(cut, r["t1"] + 3600)
+    i, room, left = len(rows), limit * 0.75, days * 86400        # over the limit is far more than usual: keep less detail
+    while i:
+        room, left = room - len(dump(rows[i - 1])), left - secs[i - 1]
+        if room < 0 or left < 0:
             break
-    cut -= cut % 3600                            # whole hours only, or the next run would split one
-    gone = [r for r in rows if r["t1"] <= cut]
-    keep = [r for r in rows if r["t1"] > cut]
-    if gone:
-        append_lines(hist, [dump(r) for r in coarse(gone)])
-    replace_file(main, [dump(r) for r in keep], limit)
-    for p in paths[:-1]:
-        os.unlink(p)
-    # whole days only; what is missing in days.jsonl is always made from the hours
-    end = last_t1(hist)
-    whole = [r for r in read_rows(hist, last_t1(daily) + 1) if r["t0"] < end - end % 86400]
-    if whole:
-        append_lines(daily, [dump(r) for r in coarse(whole, 86400, 14400)])
-    keep_days = float(c["HISTORY_DAYS"])
-    expire(hist, newest, keep_days, int(c["HISTORY_MAX_BYTES"]))
-    expire(daily, newest, keep_days, int(c["HISTORY_MAX_BYTES"]))
-    for n in ("charges.jsonl", "predictions.jsonl"):
-        expire(os.path.join(c["STATE_DIR"], n), newest, keep_days, int(c["LOG_MAX_BYTES"]))
+        i -= 1
+    while 0 < i < len(rows) and rows[i - 1]["t0"] // 3600 == rows[i]["t0"] // 3600:
+        i -= 1                                   # whole hours only, or the next run would split one
+    if i:
+        replace_file(os.path.join(c["STATE_DIR"], "moving.json"), [dump({"last": rows[i - 1], "rows": coarse(rows[:i])})])
+        replace_file(main, [dump(r) for r in rows[i:]])
+        finish_move(c)
+    for n, most in (("history.jsonl", "HISTORY_MAX_BYTES"), ("days.jsonl", "HISTORY_MAX_BYTES"),
+                    ("charges.jsonl", "LOG_MAX_BYTES"), ("predictions.jsonl", "LOG_MAX_BYTES")):
+        expire(os.path.join(c["STATE_DIR"], n), int(c[most]))
     return True
 
 
@@ -1842,12 +1908,19 @@ def thin(c, force=False):
 
 def load_rollups(c, since_ts=0, by_day=False):
     """(rows in order, the daemon's live state). by_day: days instead of hours where the detail is gone."""
-    rows = read_rows(os.path.join(c["STATE_DIR"], "days.jsonl"), since_ts) if by_day else []
-    done = max((r["t1"] for r in rows), default=0)
-    rows += [r for r in read_rows(os.path.join(c["STATE_DIR"], "history.jsonl"), max(since_ts, done + 1)) if r["t1"] > done]
-    done = max((r["t1"] for r in rows), default=0)
-    for p in detail_paths(c):
-        rows += [r for r in read_rows(p, max(since_ts, done + 1)) if r["t1"] > done]
+    hist, daily = (os.path.join(c["STATE_DIR"], n) for n in ("history.jsonl", "days.jsonl"))
+    rows = detail_rows(c, since_ts)
+    try:
+        hours, out = moving(c)
+    except (OSError, ValueError, KeyError):
+        hours, out = None, False
+    days = read_rows(daily, since_ts, ordered=True) if by_day and not out else []
+    have = {utc_day(r) for r in days}
+    old = [r for r in read_rows(hist, max(since_ts, max(have, default=0) * 86400), ordered=True) if utc_day(r) not in have]
+    if out:                                      # cut on their way into the history
+        there = {dump(r) for r in old}
+        old += [r for r in hours if r["t1"] >= since_ts and dump(r) not in there]
+    rows = days + old + rows
     live = None
     try:
         with open(os.path.join(c["RUN_DIR"], "current.json")) as f:
@@ -1867,7 +1940,8 @@ def load_charges(c, since_ts=0):
     try:
         with open(os.path.join(c["STATE_DIR"], "charge-now.json")) as f:
             r = json.load(f)
-        if r["t1"] >= since_ts and not any(x["t0"] == r["t0"] for x in rows):
+        rows += [x for x in r.pop("wait", []) if x["t1"] >= since_ts and not any(y["t0"] == x["t0"] for y in rows)]
+        if r and r["t1"] >= since_ts and not any(x["t0"] == r["t0"] for x in rows):
             rows.append(dict(r, running=1))
     except (OSError, ValueError, KeyError, TypeError):
         pass
@@ -1973,6 +2047,7 @@ def battery_now(c):
 def report(c, hours=None, since=None, top=10):
     prof, ppath, how = load_profile(c)
     rows, live = load_rollups(c, clocks()[0] - max(45 * 24, hours or 0) * 3600)
+    rows = [r for r in rows if r["t0"] <= clocks()[0] + 60]      # not what a clock that was ahead left
     start = 0
     label = "all data"
     if since:

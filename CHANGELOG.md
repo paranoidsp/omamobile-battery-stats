@@ -10,7 +10,7 @@ final `-1`). Features raise the middle number, fixes the last.
 - Every charge is kept for a year with its whole curve: level, current and voltage over time, the charger and the charge limit. `omamobile-battery charges` lists them.
 - Notes what it said about time left and time to full, and `omamobile-battery accuracy` compares that with what really happened.
 - Charging is no longer counted as use. The kernel sometimes says "Discharging" on the charger; the current now decides.
-- History survives a battery that ran flat, and a clock that is wrong until the network corrects it.
+- History and charges survive a battery that ran flat, a full disk, and a clock that is wrong, however far. A year stays at least; only a size limit removes the oldest.
 - Shows how long an app used the processor with the screen off.
 
 ## 0.1.1 (unreleased)

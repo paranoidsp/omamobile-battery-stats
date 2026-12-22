@@ -431,21 +431,28 @@ span = (h[-1]["t1"] - h[0]["t0"]) / 86400
 ok(h[-1]["t1"] <= det[0]["t0"] + 1 and 36 <= span <= 40, "after the first thinning the detail and %.1f days of history meet without overlap" % span)
 ok(not omb.thin(cl), "it doesn't run again until a day's worth is due")
 before_cut = total(month())
-with open(os.path.join(LONG, "rollups.jsonl"), "w") as f:           # power cut between the two files: old detail still there
-    f.writelines(allrows)
-ok(total(month()) == before_cut or all(abs(a - b) <= 3 for a, b in zip(total(month()), before_cut, strict=True)), "a power cut between the two files counts nothing twice")
-ok(omb.thin(cl, force=True) and all(abs(a - b) <= 3 for a, b in zip(total(month()), before_cut, strict=True)), "... and the next run cleans up")
-real_replace = omb.os.replace
-hash_ = [open(os.path.join(LONG, f)).read() for f in sorted(os.listdir(LONG))]
+real_unlink, short = omb.os.unlink, dict(cl, DETAIL_DAYS="6")
 
 
 def full(*_a):
     raise OSError(28, "No space left on device")
 
 
+omb.os.unlink = full                                # a cut after the history was written, before moving.json is gone
+try:
+    omb.thin(short, force=True)
+    ok(False, "a cut in the middle")
+except OSError:
+    pass
+omb.os.unlink = real_unlink
+ok(all(abs(a - b) <= 3 for a, b in zip(total(month()), before_cut, strict=True)), "a power cut between the files counts nothing twice")
+ok(omb.thin(short, force=True) and all(abs(a - b) <= 3 for a, b in zip(total(month()), before_cut, strict=True))
+   and not os.path.exists(os.path.join(LONG, "moving.json")), "... and the next run cleans up")
+real_replace = omb.os.replace
+hash_ = [open(os.path.join(LONG, f)).read() for f in sorted(os.listdir(LONG))]
 omb.os.replace = full
 try:
-    omb.thin(cl, force=True)
+    omb.thin(dict(cl, DETAIL_DAYS="5"), force=True)
     ok(False, "a full disk is reported")
 except OSError:
     pass
@@ -507,7 +514,7 @@ mo = omb.timeline(cy, 720.0, 14400)
 t2_ = omb.time.perf_counter()
 print("# timeline: a year %.2f s, %d kB; 30 days %.2f s, %d kB" % (t1_ - t0_, len(omb.dump(yr)) / 1000, t2_ - t1_, len(omb.dump(mo)) / 1000))
 late = END - 20 * 86400
-ok(omb.read_rows(os.path.join(YEAR, "history.jsonl"), late) == [r for r in omb.read_rows(os.path.join(YEAR, "history.jsonl")) if r["t1"] >= late],
+ok(omb.read_rows(os.path.join(YEAR, "history.jsonl"), late, ordered=True) == [r for r in omb.read_rows(os.path.join(YEAR, "history.jsonl")) if r["t1"] >= late],
    "the last weeks are found in a year without reading all of it")
 ok(len(omb.dump(yr)) < 950000 and yr["level"][0][0] < END - 355 * 86400 and yr["level"][-1][0] > END - 7200, "timeline: a year, from end to end")
 ok(all(a[0] <= b[0] for a, b in zip(yr["level"], yr["level"][1:], strict=False)), "timeline: a year's levels in order")
