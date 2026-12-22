@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: MIT
+[Unit]
+Description=Battery forecast: learn from this phone's charges and use
+Documentation=file:///usr/share/doc/omamobile-battery-stats/README.md
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/omamobile-battery tune --scheduled
+TimeoutStartSec=5min
+Nice=19
+IOSchedulingClass=idle
+CPUSchedulingPolicy=idle
+PrivateNetwork=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+ReadWritePaths=/var/lib/mobile-os/battery-stats
