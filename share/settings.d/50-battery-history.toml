@@ -1,0 +1,80 @@
+# SPDX-License-Identifier: MIT
+# This package's rows in the Settings app (Power & Battery > Battery history), read by omamobile-set. The defaults here are
+# those of bin/omamobile-battery, and the ranges are those of `omamobile-battery config set` and of the root action
+# (share/settings-root.d): test/settings.py compares them. Only a changed value is stored, in the user's settings.
+
+["battery.history_limit"]
+title = "History limit"
+summary = "50 MB is about 2 years. A smaller limit deletes the oldest part within a day."
+page = "Power & Battery"
+section = "Battery history"
+order = 1100
+type = "int"
+widget = "choice"
+choices = [50, 100, 200, 500, 1000]
+min = 50
+max = 1000
+unit = "MB"
+default = 50
+scope = "system"
+set = ["/usr/lib/omamobile-settings/backends/root.sh", "battery_history_limit", "{value}"]
+get = ["/usr/bin/omamobile-battery", "config", "get"]
+get_path = "history_limit"
+requires = ["/usr/bin/omamobile-battery", "config", "get"]
+
+["battery.history_remove"]
+title = "Remove when full"
+summary = "10 MB is about 5 months, the oldest first. Your charges are always kept."
+page = "Power & Battery"
+section = "Battery history"
+order = 1101
+type = "int"
+widget = "choice"
+choices = [5, 10, 15, 20, 25]
+min = 5
+max = 25
+unit = "MB"
+default = 10
+scope = "system"
+set = ["/usr/lib/omamobile-settings/backends/root.sh", "battery_history_remove", "{value}"]
+get = ["/usr/bin/omamobile-battery", "config", "get"]
+get_path = "history_remove"
+requires = ["/usr/bin/omamobile-battery", "config", "get"]
+
+["battery.measure_screen_on"]
+title = "Measure every, screen on"
+summary = "Shorter is more exact and uses a little more power."
+page = "Power & Battery"
+section = "Battery history"
+order = 1102
+type = "int"
+widget = "choice"
+choices = [10, 15, 30, 60, 120, 300]
+min = 10
+max = 300
+unit = "s"
+default = 30
+scope = "system"
+set = ["/usr/lib/omamobile-settings/backends/root.sh", "battery_measure_on", "{value}"]
+get = ["/usr/bin/omamobile-battery", "config", "get"]
+get_path = "measure_screen_on"
+requires = ["/usr/bin/omamobile-battery", "config", "get"]
+
+["battery.measure_screen_off"]
+title = "Measure every, screen off"
+summary = "It never wakes a sleeping phone."
+page = "Power & Battery"
+section = "Battery history"
+order = 1103
+type = "int"
+widget = "choice"
+choices = [60, 120, 300, 600, 900]
+min = 60
+max = 900
+unit = "s"
+default = 120
+scope = "system"
+set = ["/usr/lib/omamobile-settings/backends/root.sh", "battery_measure_off", "{value}"]
+get = ["/usr/bin/omamobile-battery", "config", "get"]
+get_path = "measure_screen_off"
+requires = ["/usr/bin/omamobile-battery", "config", "get"]

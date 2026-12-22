@@ -7,7 +7,16 @@
   omamobile-battery apps|components|wakeups [same options]
   omamobile-battery sessions [-H HOURS]   charge / discharge sessions
   omamobile-battery now [--json]          battery reading right now
+  omamobile-battery timeline [-H HOURS] [--bucket S] [--before HOURS]
+                                 the battery page's data (JSON): level, screen / sleep / charging, and
+                                 what used power in every bucket (0 = as recorded)
+  omamobile-battery charges [-H HOURS] [--json]
+                                 every charge: levels, time, charger; --json has the whole curve
+  omamobile-battery accuracy [-H HOURS] [--json]
+                                 how good "time left" and "time to full" were, against what happened
   omamobile-battery status                daemon, profile, data files, measured overhead
+  omamobile-battery config get | set NAME VALUE | reset NAME
+                                 how much is kept and how often it measures (JSON), as in the Settings app
   omamobile-battery flush                 ask the daemon to write its RAM window to disk now
   omamobile-battery daemon                the collector (omamobile-battery-stats.service)
   omamobile-battery profile [show]        the power profile in use and where it came from
@@ -21,35 +30,39 @@ appends one compact rollup line to STATE_DIR/rollups.jsonl every ROLLUP_INTERVAL
 plug/unplug, before suspend (rate-limited) and at shutdown. Energy is estimated from the
 power profile (mA per CPU cluster and frequency, screen, radios, GPS, audio, ...) like
 Android's BatteryStats, and compared with what the fuel gauge measured.
-Config: /etc/omamobile/battery-stats.conf (KEY=VALUE). Test hooks: OMB_ROOT, OMB_STATE_DIR,
-OMB_RUN_DIR, OMB_CONF, OMB_SHARE.
+Config: /etc/omamobile/battery-stats.conf (KEY=VALUE), then battery-stats.settings.conf beside it (`config set`).
+Test hooks: OMB_ROOT, OMB_STATE_DIR, OMB_RUN_DIR, OMB_CONF, OMB_SHARE.
 """
 import glob
 import json
 import os
+import re
 import signal
-import struct
-import subprocess
 import sys
 import time
-import zipfile
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 SCHEMA = "omamobile-battery-stats/1"
+TIMELINE_SCHEMA = "omamobile-battery-timeline/1"
 ROOT = os.environ.get("OMB_ROOT", "")
 SHARE = os.environ.get("OMB_SHARE", "/usr/share/omamobile-battery-stats")
 CONF_PATH = os.environ.get("OMB_CONF", "/etc/omamobile/battery-stats.conf")
+# what the Settings app changed, and only that; read after CONF_PATH, which belongs to the package
+USER_CONF_PATH = re.sub(r"\.conf$", "", CONF_PATH) + ".settings.conf"
 HZ = os.sysconf("SC_CLK_TCK")
+
+DETAIL_DAYS = 7                                  # in full detail; what is older is kept by the hour
 
 DEFAULTS = {
     "SAMPLE_INTERVAL": "30",
     "SAMPLE_INTERVAL_SCREEN_OFF": "120",
     "ROLLUP_INTERVAL": "900",
+    "ROLLUP_INTERVAL_SCREEN_ON": "300",
     "SUSPEND_FLUSH_MIN_GAP": "300",
     "STATE_DIR": "/var/lib/mobile-os/battery-stats",
     "RUN_DIR": "/run/omamobile-battery-stats",
-    "ROLLUP_MAX_BYTES": "2097152",
-    "ROLLUP_KEEP": "2",
+    "HISTORY_MAX_MB": "50",
+    "HISTORY_PRUNE_MB": "10",
     "APPS_PER_ROLLUP": "30",
     "WAKEUPS_PER_ROLLUP": "25",
     "PROFILE": "auto",
@@ -71,18 +84,46 @@ COMPONENT_LABELS = {
 
 # ---------------------------------------------------------------- small helpers
 
+# settings with limits: name in `config`, lowest and highest value. Anything else counts as the default.
+RANGES = {
+    "HISTORY_MAX_MB": ("history_limit", 50, 1000),
+    "HISTORY_PRUNE_MB": ("history_remove", 5, 25),
+    "SAMPLE_INTERVAL": ("measure_screen_on", 10, 300),
+    "SAMPLE_INTERVAL_SCREEN_OFF": ("measure_screen_off", 60, 900),
+}
+
+
+def in_range(k, v):
+    return bool(re.fullmatch("[0-9]{1,6}", str(v))) and RANGES[k][1] <= int(v) <= RANGES[k][2]
+
+
+def setting(c, k):
+    """The value to use. Checked here, at every use: a typo must not delete history or keep the phone busy."""
+    return int(c[k]) if in_range(k, c.get(k)) else int(DEFAULTS[k])
+
+
+def odd_settings(c):
+    return ["%s=%s can't be used, taking %s: a whole number from %d to %d" % (k, c.get(k), DEFAULTS[k], lo, hi)
+            for k, (_name, lo, hi) in RANGES.items() if not in_range(k, c.get(k))]
+
+
+def read_conf(path):
+    c = {}
+    try:
+        with open(path, errors="replace") as f:
+            for line in f:
+                line = line.split("#", 1)[0].strip()
+                if "=" in line:
+                    k, v = line.split("=", 1)
+                    c[k.strip()] = v.strip().strip('"')
+    except OSError:
+        pass
+    return c
+
+
 def conf():
-    c = dict(DEFAULTS)
-    for path in (CONF_PATH,):
-        try:
-            with open(path) as f:
-                for line in f:
-                    line = line.split("#", 1)[0].strip()
-                    if "=" in line:
-                        k, v = line.split("=", 1)
-                        c[k.strip()] = v.strip().strip('"')
-        except OSError:
-            pass
+    c = dict(DEFAULTS, **read_conf(CONF_PATH))
+    c.update((k, v) for k, v in read_conf(USER_CONF_PATH).items() if k in RANGES)
     if os.environ.get("OMB_STATE_DIR"):
         c["STATE_DIR"] = os.environ["OMB_STATE_DIR"]
     if os.environ.get("OMB_RUN_DIR"):
@@ -129,6 +170,7 @@ def fnmatch_any(name, patterns):
 
 def axml_events(data):
     """Minimal decoder for Android binary XML (AXML): [('start', tag, attrs) | ('end', tag) | ('text', s)]."""
+    import struct
     strings, out = [], []
     if len(data) < 8 or struct.unpack_from("<H", data, 0)[0] != 0x0003:
         raise ValueError("not binary XML")
@@ -238,6 +280,7 @@ def power_profile_from_axml(data):
 
 def overlay_info(z):
     """(priority, targetPackage) of a static RRO apk, or None."""
+    import struct
     try:
         for ev in axml_events(z.read("AndroidManifest.xml")):
             if ev[0] == "start" and ev[1] == "overlay":
@@ -251,6 +294,7 @@ def overlay_info(z):
 def profile_from_apks(apks):
     """Pick the power_profile.xml Android itself would use: the highest-priority static overlay that
     targets 'android' and carries res/xml/power_profile.xml; else framework-res.apk's own."""
+    import zipfile
     cands = []
     for path in apks:
         try:
@@ -278,6 +322,7 @@ APK_PATHS = ["/overlay", "/system/framework/framework-res.apk", "/framework/fram
 
 
 def debugfs_ls(img, path):
+    import subprocess
     r = subprocess.run(["debugfs", "-c", "-R", "ls -p " + path, img], capture_output=True, text=True, timeout=60)
     names = []
     for line in r.stdout.splitlines():
@@ -288,6 +333,7 @@ def debugfs_ls(img, path):
 
 
 def debugfs_cat(img, path, dest):
+    import subprocess
     with open(dest, "wb") as out:
         subprocess.run(["debugfs", "-c", "-R", "cat " + path, img], stdout=out, stderr=subprocess.DEVNULL, timeout=120)
     return os.path.getsize(dest) > 0
@@ -316,6 +362,7 @@ def apks_from_ext4(images, workdir):
 def lp_partitions(super_dev, slot_suffix="_a"):
     """Parse the Android dynamic-partition (LP) metadata of a super block device/image.
     Returns {name: [(offset_bytes, length_bytes), ...]} for partitions ending in slot_suffix."""
+    import struct
     with open(super_dev, "rb") as f:
         f.seek(4096)
         geo = f.read(4096)
@@ -860,11 +907,80 @@ def new_window(t):
             "scr": {"on_s": 0.0, "off_s": 0.0, "on_mAh": 0.0, "off_mAh": 0.0, "on_drop": 0, "off_drop": 0,
                     "bright_s": 0.0},
             "meas": {"int_mAh": 0.0, "cc_mAh": None, "cap_drop": 0},
-            "comp": {}, "comp_s": {}, "apps": {}, "wake": {}, "susp": {}, "events": [], "self_cpu_s": 0.0}
+            "comp": {}, "comp_s": {}, "apps": {}, "wake": {}, "susp": {}, "events": [], "self_cpu_s": 0.0,
+            "dis_s": 0.0, "chg_s": 0.0, "chg_mAh": 0.0, "trk": []}
 
 
 def add(d, k, v):
     d[k] = d.get(k, 0.0) + v
+
+
+T_SCREEN, T_PLUG, T_CHARGE, T_SLEEP = 1, 2, 4, 8        # the flags of a track entry
+
+
+class Direction:
+    """Is the battery filling or emptying? Neither the gauge's status nor its current's sign can be trusted
+    alone: our kernels up to r17 say Charging off the cable and Discharging on it whenever the charger's own
+    status is unknown, and drivers disagree about which sign means charging. But a phone without a cable is
+    always discharging, so its current then shows the driver's sign. Until that was seen once, the kernel's
+    documented sign (negative = discharging) holds. The learned sign is kept across restarts."""
+
+    MIN_UA = 5000            # below this the reading is noise
+
+    def __init__(self, path=None):
+        self.path = path
+        self.votes = 2       # > 0: discharging is negative. A single odd reading (just after a plug) can't flip it
+        v = rd(path) if path else None
+        if v in ("1", "-1"):
+            self.votes = 3 * int(v)
+
+    def learn(self, bat, plug):
+        ua = bat.get("ua")
+        if plug or ua is None or abs(ua) < self.MIN_UA:
+            return
+        was = self.votes
+        self.votes = max(-6, min(6, self.votes + (1 if ua < 0 else -1)))
+        if self.votes == 0:
+            self.votes = -1 if was > 0 else 1
+        if self.path and (was > 0) != (self.votes > 0):
+            try:
+                os.makedirs(os.path.dirname(self.path), exist_ok=True)
+                with open(self.path, "w") as f:
+                    f.write("1" if self.votes > 0 else "-1")
+            except OSError:
+                pass
+
+    def charging_ma(self, bat, plug):
+        """Signed mA, + = into the battery; None when the gauge gives no current."""
+        ua = bat.get("ua")
+        if ua is None:
+            return None
+        if not plug:
+            return -abs(ua) / 1000.0
+        return (ua if self.votes > 0 else -ua) / 1000.0
+
+    def discharging(self, bat, plug):
+        if not plug:
+            return True
+        ma = self.charging_ma(bat, plug)
+        if ma is None:
+            return (bat.get("status") or "").lower().startswith("discharg")
+        return ma < -self.MIN_UA / 1000.0
+
+
+def track_add(w, dt, susp, cap, flags, ma):
+    """One entry per stretch with the same level and state: [offset s, seconds, level %, flags, mean mA (+ = charging)]."""
+    trk = w["trk"]
+    if susp > dt / 2:
+        flags |= T_SLEEP
+    if trk and trk[-1][2] == cap and trk[-1][3] == flags:
+        e = trk[-1]
+        if ma is not None:
+            e[4] = ma if e[4] is None else (e[4] * e[1] + ma * dt) / (e[1] + dt)
+        e[1] += dt
+        return
+    off = trk[-1][0] + trk[-1][1] if trk else 0.0
+    trk.append([off, dt, cap, flags, ma])
 
 
 class Accountant:
@@ -873,6 +989,7 @@ class Accountant:
         self.labeler = Labeler()
         self.gpu = GpuClients()
         self.c = src.c
+        self.dir = Direction()
         self.cluster_of_cpu = {}
         self.policy_cluster = []
         clusters = prof.clusters
@@ -1078,15 +1195,33 @@ class Accountant:
         for k, v in act.items():
             add(w["comp_s"], k, v)
         for lab, (kind, ticks, m, gns, gm) in per.items():
-            e = w["apps"].setdefault(lab, [kind, 0.0, 0.0, 0.0])
+            e = w["apps"].setdefault(lab, [kind, 0.0, 0.0, 0.0, 0.0])
+            if not on_a and not on_b:
+                e[4] += ticks / HZ
             e[1] += ticks / HZ
             e[2] += gns / 1e9
             e[3] += (m + gm) / 3600.0
 
         # measured: fuel gauge
         ba, bb = a.get("bat") or {}, b.get("bat") or {}
-        # the gauge's own status decides: a phone on a weak USB host port can be plugged and discharging
-        disch = (bb.get("status") or "").lower().startswith("discharg")
+        # a phone on a weak USB port can be plugged and still discharging: the current decides, not the cable
+        self.dir.learn(ba, a.get("plug"))
+        self.dir.learn(bb, b.get("plug"))
+        disch = self.dir.discharging(bb, b.get("plug"))
+        ma_b = self.dir.charging_ma(bb, b.get("plug"))
+        charging = bool(b.get("plug")) and ma_b is not None and ma_b > self.dir.MIN_UA / 1000.0
+        if disch:
+            w["dis_s"] += dt
+        elif charging:
+            w["chg_s"] += dt
+            ma_a = self.dir.charging_ma(ba, a.get("plug"))
+            w["chg_mAh"] += max(0.0, ma_b if ma_a is None else (ma_a + ma_b) / 2) * dt / 3600.0
+        if bb.get("cap") is not None:
+            if "cap0" not in w:
+                w["cap0"] = ba.get("cap")
+            w["cap1"] = bb["cap"]
+            track_add(w, dt, susp, bb["cap"], (T_SCREEN if on_a else 0) | (T_PLUG if b.get("plug") else 0)
+                      | (T_CHARGE if charging else 0), ma_b)
         meas_mah = 0.0
         if disch:
             if ba.get("cc") is not None and bb.get("cc") is not None:
@@ -1135,24 +1270,213 @@ def compact(w, c):
     """Trim a window for storage: round, keep top apps and wakeups."""
     r = dict(w)
     r["t0"], r["t1"] = int(w["t0"]), int(w["t1"])
-    for k in ("awake_s", "susp_s", "plug_s", "self_cpu_s"):
+    for k in ("awake_s", "susp_s", "plug_s", "self_cpu_s", "dis_s", "chg_s", "chg_mAh"):
         r[k] = round(w[k], 2)
+    r["trk"] = [[int(e[0]), int(round(e[1])), e[2], e[3], None if e[4] is None else int(round(e[4]))] for e in w["trk"]]
     r["scr"] = {k: round(v, 3) if isinstance(v, float) else v for k, v in w["scr"].items()}
     r["meas"] = {k: (round(v, 3) if isinstance(v, float) else v) for k, v in w["meas"].items()}
     r["comp"] = {k: round(v, 4) for k, v in w["comp"].items() if v > 0}
     r["comp_s"] = {k: round(v, 1) for k, v in w["comp_s"].items() if v > 0}
-    apps = sorted(w["apps"].items(), key=lambda kv: -kv[1][3])
+    apps = sorted(w["apps"].items(), key=lambda kv: (kv[0] == "(other)", -kv[1][3]))     # what is merged already comes last
     n = int(c["APPS_PER_ROLLUP"])
-    keep = {k: [v[0], round(v[1], 2), round(v[2], 3), round(v[3], 4)] for k, v in apps[:n]}
+    keep = {k: [v[0], round(v[1], 2), round(v[2], 3), round(v[3], 4), round(v[4], 1)] for k, v in apps[:n]}
     if len(apps) > n:
-        o = [0.0, 0.0, 0.0]
-        for _k, v in apps[n:]:
-            o = [o[0] + v[1], o[1] + v[2], o[2] + v[3]]
-        keep["(other)"] = ["other", round(o[0], 2), round(o[1], 3), round(o[2], 4)]
+        o = [sum(v[i] for _k, v in apps[n:]) for i in (1, 2, 3, 4)]
+        keep["(other)"] = ["other", round(o[0], 2), round(o[1], 3), round(o[2], 4), round(o[3], 1)]
     r["apps"] = keep
     wk = sorted(w["wake"].items(), key=lambda kv: (-kv[1][0], -kv[1][2]))
     r["wake"] = {k: v for k, v in wk[: int(c["WAKEUPS_PER_ROLLUP"])] if any(v)}
     return r
+
+
+# ---------------------------------------------------------------- charges and predictions
+
+def temp_stuck(raw):
+    """The OnePlus 7T's battery always reads 24.0 degrees, whatever its real temperature."""
+    return raw == 240 and "oneplus,hotdogb" in (rd(P("/proc/device-tree/compatible")) or "").split("\0")
+
+
+def charger_info(src):
+    """What the cable offers: {type, ma (input limit), mv}, as far as the driver says."""
+    out = {}
+    for d in src.chargers:
+        if rd(d + "/online") != "1":
+            continue
+        t = rd(d + "/usb_type") or ""
+        t = t[t.find("[") + 1:t.find("]")] if "[" in t else ""
+        out["type"] = t if t not in ("", "Unknown") else rd(d + "/type")
+        for k, names in (("ma", ("input_current_limit", "current_max")), ("mv", ("voltage_now", "voltage_max"))):
+            v = next((x for x in (rdi(d + "/" + n) for n in names) if x is not None and x > 0), None)
+            if v is not None:
+                out[k] = round(v / 1000)
+        break
+    return out
+
+
+class ChargeLog:
+    """One record per time on the cable: STATE_DIR/charges.jsonl, kept as long as the history, not thinned out.
+    pts: [seconds since t0, level %, mA into the battery, mV, tenths of a degree or None], a point whenever the level
+    moves or the current changes by a fifth, at least every 15 minutes, at most every 45 s. The running charge is in
+    charge-now.json, written with every rollup, so a flat battery or a restart loses a quarter of an hour at most."""
+
+    MAX_PTS = 600
+
+    def __init__(self, c):
+        self.path = os.path.join(c["STATE_DIR"], "charges.jsonl")
+        self.now_path = os.path.join(c["STATE_DIR"], "charge-now.json")
+        self.rec = None
+        self.wait = []                       # ended, but not in the file yet: the disk was full
+        self.dirty = False
+        try:
+            with open(self.now_path) as f:
+                r = json.load(f)
+            self.wait = r.pop("wait", [])
+            if r and r["t0"] <= r["t1"] and r["pts"]:
+                self.rec = r
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        self.loaded = self.rec is not None
+
+    def sample(self, t, plug, bat, ma, src, jump=0.0):
+        r = self.rec
+        if r and abs(jump) > 5 and not self.loaded:              # the clock was set: move the charge along
+            r["t0"], r["t1"] = int(r["t0"] + jump), int(r["t1"] + jump)
+        cap = bat.get("cap")
+        if r and self.loaded:
+            # the same charge after a restart, or one that ended while nobody looked?
+            self.loaded = False
+            if not plug or cap is None or t < r["t1"] or t - r["t1"] > 1800 or cap < r["cap1"] - 1:
+                self.finish(cut=True)
+                r = None
+        if not plug:
+            if r:
+                r["t1"] = max(r["t1"], int(t))
+                self.finish()
+            return
+        if cap is None:
+            return
+        if r is None:
+            limit, _can = charge_limit(src)
+            r = self.rec = {"v": 1, "t0": int(t), "t1": int(t), "cap0": cap, "cap1": cap, "charger": charger_info(src),
+                            "limit": limit or 100, "mAh": 0.0, "pts": []}
+        pts, off = r["pts"], int(t) - r["t0"]
+        gap = off - pts[-1][0] if pts else None
+        if ma is not None and t > r["t1"] and t - r["t1"] < 1800:
+            r["mAh"] = round(r["mAh"] + ma * (t - r["t1"]) / 3600.0, 2)
+        r["t1"], r["cap1"] = int(t), cap
+        new = None if ma is None else int(round(ma))
+        moved = gap is not None and (cap != pts[-1][1] or (new is not None and pts[-1][2] is not None
+                                                           and abs(new - pts[-1][2]) > max(60, abs(pts[-1][2]) * 0.2)))
+        if gap is None or gap >= 900 or (moved and gap >= 45):
+            # the charger settles after the plug, and the negotiation may end later: keep the best it offered
+            got = charger_info(src)
+            if got.get("ma", 0) >= r["charger"].get("ma", 0):
+                r["charger"] = got or r["charger"]
+            temp = bat.get("temp")
+            pts.append([off, cap, new, None if bat.get("uv") is None else round(bat["uv"] / 1000), None if temp_stuck(temp) else temp])
+            if len(pts) > self.MAX_PTS:
+                r["pts"] = pts[::2] if len(pts) % 2 else pts[::2] + [pts[-1]]
+        self.dirty = True
+
+    def save(self):
+        """Keep the running charge on disk. Not synced by itself: the rollup beside it is."""
+        if self.wait:
+            self.flush()
+        if not self.dirty or not (self.rec or self.wait):
+            return
+        try:
+            with open(self.now_path + ".tmp", "w") as f:
+                f.write(dump(dict(self.rec or {}, **({"wait": self.wait} if self.wait else {}))))
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(self.now_path + ".tmp", self.now_path)
+            self.dirty = False
+        except OSError as e:
+            print("omamobile-battery: cannot save the charge: %s" % e, file=sys.stderr)
+
+    def finish(self, cut=False):
+        r, self.rec = self.rec, None
+        if cut:
+            r["cut"] = 1                                         # the end wasn't seen
+        if r["t1"] - r["t0"] >= 120:
+            self.wait.append(r)
+        self.flush()
+
+    def flush(self):
+        """Write what has ended. A record is let go only when it is in the file: on a full disk it waits for room.
+        One that is there already (a cut before charge-now.json was removed) is known by its start, not by its end:
+        the clock may have been ahead or behind."""
+        try:
+            if self.wait:
+                there = {(x["t0"], x.get("cap0")) for x in read_rows(self.path, strict=True)}
+                append_lines(self.path, [dump(x) for x in self.wait if (x["t0"], x.get("cap0")) not in there])
+                self.wait = []
+            if self.rec:
+                self.dirty = True                                # the next save drops what waited
+            elif os.path.exists(self.now_path):
+                os.unlink(self.now_path)
+        except OSError as e:
+            self.dirty = True
+            print("omamobile-battery: cannot write the charge: %s" % e, file=sys.stderr)
+
+
+PACE_S, PACE_BACK_S = 3 * 3600, 12 * 3600       # time left: the last 3 hours on battery, from the last 12
+
+
+def pace_row(r, capacity):
+    """(t0, t1, on battery?, % used, mAh put in) of a rollup."""
+    bat = on_battery(r) >= 0.5
+    m = r.get("meas", {})
+    mah = m.get("cc_mAh") if m.get("cc_mAh") is not None else m.get("int_mAh", 0)
+    return (r["t0"], r["t1"], bat, mah * 100.0 / capacity if capacity and mah and mah > 0 else m.get("cap_drop", 0), r.get("chg_mAh", 0))
+
+
+def charge_secs(level, goal, capacity, ma):
+    """Seconds from `level` to `goal`. A lithium cell takes a steady current to about 80 %, then less and less, to a
+    tenth of it at the end. A current measured above 80 % is already a reduced one, so it is scaled back first."""
+    def share(x):
+        return 1.0 if x <= 80 else max(0.1, 1 - (x - 80) / 20.0 * 0.9)
+    if not capacity or ma is None or ma <= 0 or goal <= level:
+        return None
+    top, secs, x = ma / share(level), 0.0, float(level)
+    while x < goal:
+        secs += min(1.0, goal - x) / 100 * capacity / (top * share(x + 0.5)) * 3600
+        x += 1
+    return secs
+
+
+def estimate(pace, t, level, plug, ma, capacity, limit=None):
+    """What the battery page says at the top: {"k": "left", "s": seconds, "rate": % an hour, "secs": seconds on battery
+    it rests on}, {"k": "full", "s", "goal", "mA"}, or None when it can't be told. `pace`: pace_row()s in order."""
+    if level is None:
+        return None
+    if not plug:
+        use = weight = secs = 0.0
+        for a, b, bat, pct, _in in reversed(pace):
+            if secs >= PACE_S or t - b > PACE_BACK_S:
+                break
+            if not bat:
+                continue
+            w = 2.718281828459045 ** (-secs / 5400.0)            # the newest counts most
+            use += pct * w
+            weight += (b - a) * w
+            secs += b - a
+        if secs < 1200 or use <= 0:
+            return None
+        rate = use * 3600 / weight
+        return {"k": "left", "s": round(level / rate * 3600), "rate": round(rate, 3), "secs": round(secs)}
+    goal = limit or 100
+    if ma is None or ma <= 5 or level >= goal:
+        return None
+    mah = secs = 0.0
+    for a, b, bat, _pct, put in reversed(pace):
+        if secs >= 900 or bat or t - b > 600 or not put > 0:
+            break
+        mah += put
+        secs += b - a
+    mean = (mah * 3600 / secs + ma) / 2 if secs >= 300 else ma
+    left = charge_secs(level, goal, capacity, mean) if mean >= 100 else None
+    return None if left is None else {"k": "full", "s": round(left), "goal": goal, "mA": round(mean)}
 
 
 # ---------------------------------------------------------------- daemon
@@ -1163,6 +1487,10 @@ class Daemon:
         self.prof, self.prof_path, self.prof_how = load_profile(c)
         self.src = Sources(c)
         self.acc = Accountant(self.prof, self.src)
+        self.acc.dir = Direction(os.path.join(c["STATE_DIR"], "current-sign"))
+        self.charge = ChargeLog(c)
+        self.pace = []                           # the last hours, for the estimate
+        self.last_pred = 0.0
         self.flush_req = False
         self.stop_req = False
         self.last_disk = 0.0
@@ -1172,26 +1500,31 @@ class Daemon:
         sd = self.c["STATE_DIR"]
         os.makedirs(sd, exist_ok=True)
         path = os.path.join(sd, "rollups.jsonl")
-        try:
-            if os.path.getsize(path) >= int(self.c["ROLLUP_MAX_BYTES"]):
-                keep = int(self.c["ROLLUP_KEEP"])
-                for i in range(keep - 1, 0, -1):
-                    if os.path.exists("%s.%d" % (path, i)):
-                        os.replace("%s.%d" % (path, i), "%s.%d" % (path, i + 1))
-                os.replace(path, path + ".1")
-        except OSError:
-            pass
         rec = compact(w, self.c)
         rec["boot"] = self.boot_id
         rec["profile"] = self.prof.name
-        line = json.dumps(rec, separators=(",", ":")) + "\n"
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
-        try:
-            os.write(fd, line.encode())
-            os.fsync(fd)
-        finally:
-            os.close(fd)
+        append_lines(path, [dump(rec)])
         self.last_disk = time.monotonic()
+        try:
+            thin(self.c)
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            print("omamobile-battery: cannot thin out the history: %s" % e, file=sys.stderr)
+
+    def predict(self, snap):
+        """Note what the page would say now (at most every 10 minutes), to compare with what happens: `accuracy`."""
+        t, plug, bat = snap["wall"], bool(snap.get("plug")), snap.get("bat") or {}
+        self.pace = [p for p in self.pace if t - p[1] <= PACE_BACK_S]
+        if 0 <= t - self.last_pred < 590:
+            return
+        limit = charge_limit(self.src)[0] if plug else None
+        e = estimate(self.pace, t, bat.get("cap"), plug, self.acc.dir.charging_ma(bat, plug), self.prof.capacity(), limit)
+        if e:
+            self.last_pred = t
+            try:
+                append_lines(os.path.join(self.c["STATE_DIR"], "predictions.jsonl"),
+                             [dump(dict({"t0": int(t), "t1": int(t), "cap": bat["cap"]}, **e))], sync=False)
+            except OSError:
+                pass
 
     def write_live(self, w, snap):
         rd_ = self.c["RUN_DIR"]
@@ -1210,6 +1543,24 @@ class Daemon:
         except OSError as e:
             print("omamobile-battery: cannot write %s: %s" % (rd_, e), file=sys.stderr)
 
+    def reload(self, first=False):
+        """Take over a changed setting at once, with the window as it is."""
+        def stamp(path):
+            try:
+                st = os.stat(path)
+                return st.st_ino, st.st_mtime_ns, st.st_size
+            except OSError:
+                return None
+        now = [stamp(p) for p in (CONF_PATH, USER_CONF_PATH)]
+        if not first:
+            if now == self.conf_stamp:
+                return
+            new = conf()
+            self.c.update((k, new[k]) for k in RANGES)
+        self.conf_stamp = now
+        for why in odd_settings(self.c):
+            print("omamobile-battery: " + why, file=sys.stderr)
+
     def run(self, max_samples=None, sleep=time.sleep):
         signal.signal(signal.SIGUSR1, lambda *_: setattr(self, "flush_req", True))
         signal.signal(signal.SIGTERM, lambda *_: setattr(self, "stop_req", True))
@@ -1219,27 +1570,40 @@ class Daemon:
         self.acc.gpu.discover(prev["procs"].keys(), full=True)
         gprev = self.acc.gpu.read()
         w = new_window(prev["wall"])
+        self.pace = [pace_row(r, self.prof.capacity()) for p in detail_paths(self.c) for r in read_rows(p, prev["wall"] - PACE_BACK_S)]
         wake_prev, susp_prev = wakeup_snapshot(self.src.wakeup), suspend_stats()
         cpu0 = sum(os.times()[:2])
         last_roll = prev["mono"]
         last_plug = prev.get("plug")
+        last_dis = None
+        last_maint = prev["mono"]
         if self.prof_path is None:
             print("omamobile-battery: no power profile found; energy estimates are 0", file=sys.stderr)
+        self.reload(first=True)
         n = 0
         while True:
             on = prev.get("screen")
-            interval = float(self.c["SAMPLE_INTERVAL"] if on else self.c["SAMPLE_INTERVAL_SCREEN_OFF"])
-            slept = 0.0
-            while slept < interval and not (self.flush_req or self.stop_req):
+            every, slept = "SAMPLE_INTERVAL" if on else "SAMPLE_INTERVAL_SCREEN_OFF", 0.0
+            while slept < (interval := setting(self.c, every)) and not (self.flush_req or self.stop_req):
                 step = min(5.0, interval - slept)
                 sleep(step)
                 slept += step
+                self.reload()
             cur = snapshot(self.src)
             live = set(cur["procs"])
             self.acc.gpu.discover(live)
             gcur = self.acc.gpu.read()
             self.acc.interval(prev, cur, w, gprev, gcur)
+            # The clock was set (it is wrong after a flat battery until the network corrects it): move the window along.
+            jump = (cur["wall"] - prev["wall"]) - (cur["boot"] - prev["boot"])
+            if abs(jump) > 5:
+                w["t0"] += jump
+                for e in w["events"]:
+                    e[1] = int(e[1] + jump)
+                self.pace = [(p[0] + jump, p[1] + jump) + p[2:] for p in self.pace]
             plug = cur.get("plug")
+            bat_ = cur.get("bat") or {}
+            self.charge.sample(cur["wall"], bool(plug), bat_, self.acc.dir.charging_ma(bat_, plug), self.src, jump)
             event = None
             if plug != last_plug:
                 bat = cur.get("bat") or {}
@@ -1247,7 +1611,13 @@ class Daemon:
                 last_plug = plug
             if (cur.get("bat") or {}).get("status") == "Full" and not any(e[0] == "full" for e in w["events"]):
                 w["events"].append(["full", int(cur["wall"]), 100])
-            roll = (cur["mono"] - last_roll >= float(self.c["ROLLUP_INTERVAL"]) or event or self.stop_req
+            # a rollup is all charging or all discharging, so what the charger paid for is never counted as battery use
+            dis = self.acc.dir.discharging(cur.get("bat") or {}, plug)
+            turned = last_dis is not None and dis != last_dis and cur["mono"] - last_roll >= 120
+            last_dis = dis
+            low = dis and ((cur.get("bat") or {}).get("cap") or 100) <= 5         # it may be gone before the next one
+            every = 300.0 if low else float(self.c["ROLLUP_INTERVAL_SCREEN_ON" if cur.get("screen") else "ROLLUP_INTERVAL"])
+            roll = (cur["mono"] - last_roll >= every or event or turned or self.stop_req
                     or (self.flush_req and time.monotonic() - self.last_disk >= float(self.c["SUSPEND_FLUSH_MIN_GAP"]))
                     or (self.flush_req and self.flush_force))
             if roll:
@@ -1256,21 +1626,26 @@ class Daemon:
                     o = wake_prev.get(name, [0, 0, 0, 0])
                     dv = [max(0, x - y) for x, y in zip(v, o, strict=False)]
                     if any(dv):
-                        w["wake"][name] = dv
-                w["susp"] = {k: v - susp_prev.get(k, 0) for k, v in ss.items()}
+                        w["wake"][name] = [x + y for x, y in zip(dv, w["wake"].get(name, [0, 0, 0, 0]), strict=True)]
+                w["susp"] = {k: v - susp_prev.get(k, 0) + w["susp"].get(k, 0) for k, v in ss.items()}
                 wake_prev, susp_prev = wk, ss
                 c1 = sum(os.times()[:2])
-                w["self_cpu_s"] = c1 - cpu0
+                w["self_cpu_s"] += c1 - cpu0
                 cpu0 = c1
                 if event:
                     w["events"].append(event)
+                self.charge.save()
                 try:
                     self.write_rollup(w)
-                except OSError as e:
+                    self.pace.append(pace_row(w, self.prof.capacity()))
+                    self.predict(cur)
+                    w = new_window(cur["wall"])
+                except OSError as e:             # a full disk: go on with the same window, the next try writes both
                     print("omamobile-battery: cannot write rollup: %s" % e, file=sys.stderr)
-                w = new_window(cur["wall"])
                 last_roll = cur["mono"]
-                self.labeler_maintenance(live)
+                if cur["mono"] - last_maint >= float(self.c["ROLLUP_INTERVAL"]) - 60:
+                    last_maint = cur["mono"]
+                    self.labeler_maintenance(live)
             self.flush_req = False
             self.flush_force = False
             self.write_live(w, cur)
@@ -1279,6 +1654,7 @@ class Daemon:
             if self.stop_req or (max_samples is not None and n >= max_samples):
                 if not roll and (self.stop_req or max_samples is not None):
                     w["self_cpu_s"] = sum(os.times()[:2]) - cpu0
+                    self.charge.save()
                     if w["awake_s"] + w["susp_s"] > 0:
                         try:
                             self.write_rollup(w)
@@ -1297,23 +1673,311 @@ class Daemon:
 
 # ---------------------------------------------------------------- reading data back
 
-def load_rollups(c, since_ts=0):
-    sd = c["STATE_DIR"]
-    paths = sorted(glob.glob(os.path.join(sd, "rollups.jsonl.*")), key=lambda p: -int(p.rsplit(".", 1)[1]))
-    paths.append(os.path.join(sd, "rollups.jsonl"))
+def seek_to(f, since_ts):
+    """Go near the first line that ends at since_ts or later. The lines are in order, so a year needs a few looks."""
+    lo, hi = 0, f.seek(0, 2)
+    while hi - lo > 131072:
+        mid = (lo + hi) // 2
+        f.seek(mid)
+        f.readline()                     # the rest of a line
+        t = line_t1(f.readline(100).decode("ascii", "replace"))
+        if t is not None and t < since_ts:
+            lo = mid
+        else:
+            hi = mid
+    f.seek(lo)
+    if lo:
+        f.readline()
+
+
+def read_rows(path, since_ts=0, ordered=False, strict=False):
+    """The rows that end at since_ts or later. ordered: the file is in order of time (history.jsonl, days.jsonl), so
+    the start can be looked up; the others are in the order they were written, which a wrong clock can mix up.
+    strict: a read error is an error, for a caller who will replace the file with what this returns."""
     rows = []
-    for p in paths:
-        try:
-            with open(p) as f:
-                for line in f:
-                    try:
-                        r = json.loads(line)
-                    except ValueError:
+    try:
+        with open(path, "rb") as raw:
+            if since_ts and ordered:
+                seek_to(raw, since_ts - 2 * 86400)
+            f = (x.decode("utf-8", "replace") for x in raw)
+            for line in f:
+                if since_ts:             # t1 is always near the start: skip old lines without parsing them
+                    t = line_t1(line)
+                    if t is not None and t < since_ts:
                         continue
-                    if r.get("t1", 0) >= since_ts:
+                try:
+                    r = json.loads(line)
+                    if r["t1"] >= since_ts and r["t0"] <= r["t1"]:
                         rows.append(r)
+                except (ValueError, KeyError, TypeError):
+                    continue
+    except OSError as e:
+        if strict and not isinstance(e, FileNotFoundError):
+            raise
+    return rows
+
+
+def detail_paths(c):
+    sd = c["STATE_DIR"]                  # rollups.jsonl.N: rotated by versions before 0.2.0
+    return sorted(glob.glob(os.path.join(sd, "rollups.jsonl.[0-9]*")), key=lambda p: -int(p.rsplit(".", 1)[1])) + [
+        os.path.join(sd, "rollups.jsonl")]
+
+
+def detail_rows(c, since_ts=0, strict=False):
+    """The rollups in full detail, as written. Rows can be in two files when a cut came while they were joined."""
+    paths = detail_paths(c)
+    rows = [r for p in paths for r in read_rows(p, since_ts, strict=strict)]
+    return list({dump(r): r for r in rows}.values()) if len(paths) > 1 and os.path.exists(paths[0]) else rows
+
+
+def coarse(rows, bucket=3600, step=0):
+    """Merge rollups into steps of `bucket` seconds, charging and discharging apart. Same shape as a rollup.
+    The level track gets one entry per rollup, or per `step` seconds."""
+    out = []
+    for r in rows:
+        key = (r["t0"] // bucket, on_battery(r) >= 0.5)
+        if out and out[-1][0] == key:
+            out[-1][1].append(r)
+        else:
+            out.append((key, [r]))
+    res = []
+    for _key, g in out:
+        if len(g) == 1 and g[0].get("n"):
+            res.append(g[0])
+            continue
+        m = merge(g)
+        m["trk"] = []
+        tracks = []
+        for r in g:
+            if not r.get("trk"):
+                continue
+            if step and tracks and tracks[-1]["t0"] // step == r["t0"] // step:
+                tracks[-1] = {"t0": tracks[-1]["t0"], "t1": r["t1"], "trk": tracks[-1]["trk"] + r["trk"]}
+            else:
+                tracks.append(r)
+        for r in tracks:
+            t = r["trk"]
+            total = sum(e[1] for e in t) or 1
+            flags = sum(bit for bit in (T_SCREEN, T_PLUG, T_CHARGE, T_SLEEP) if sum(e[1] for e in t if e[3] & bit) > total / 2)
+            mas = [(e[4], e[1]) for e in t if e[4] is not None]
+            ma = sum(a * b for a, b in mas) / sum(b for _a, b in mas) if sum(b for _a, b in mas) else None
+            m["trk"].append([r["t0"] - g[0]["t0"], r["t1"] - r["t0"], t[-1][2], flags, ma])
+        r = compact(m, {"APPS_PER_ROLLUP": "15", "WAKEUPS_PER_ROLLUP": "10"})
+        if not all("dis_s" in x for x in g):
+            for k in ("dis_s", "chg_s", "chg_mAh"):
+                r.pop(k)                         # from before 0.2.0: not known
+        caps = [x[k] for x in g for k in ("cap0", "cap1") if x.get(k) is not None]
+        if caps:
+            r["cap0"], r["cap1"] = caps[0], caps[-1]
+        r["boot"], r["n"] = g[-1].get("boot"), sum(x.get("n", 1) for x in g)
+        res.append(r)
+    return res
+
+
+def dump(r):
+    return json.dumps(r, separators=(",", ":")) + "\n"
+
+
+def replace_file(path, lines):
+    """Write lines beside the file, then swap it in: a power cut leaves either the old file or the new one."""
+    tmp = path + ".tmp"
+    try:
+        with open(tmp, "w") as f:
+            f.writelines(lines)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            os.unlink(tmp)
         except OSError:
             pass
+        raise
+    fd = os.open(os.path.dirname(path), os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def append_lines(path, lines, sync=True):
+    """All of `lines` or, on a full disk, none of them."""
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o644)
+    try:
+        size = os.fstat(fd).st_size
+        # a battery that ran flat can leave half a line: end it, or the next one would be lost with it
+        data = ("\n" if size and os.pread(fd, 1, size - 1) != b"\n" else "").encode() + "".join(lines).encode()
+        try:
+            if os.write(fd, data) != len(data):
+                raise OSError(28, "the disk is full")
+            if sync:
+                os.fsync(fd)
+        except OSError:
+            os.ftruncate(fd, size)               # leave no half line behind
+            raise
+    finally:
+        os.close(fd)
+
+
+def line_t1(line):
+    """The end time of a stored line without parsing all of it; None if it has none."""
+    i = line.find('"t1":', 0, 60)
+    v = line[i + 5:i + 15] if i > 0 else ""
+    return int(v) if len(v) == 10 and v.isdigit() else None
+
+
+def last_t1(path):
+    """The end time of the last whole line of a file, 0 without one."""
+    try:
+        with open(path, "rb") as f:
+            f.seek(max(0, os.path.getsize(path) - 262144))
+            for line in reversed(f.read().splitlines()):
+                try:
+                    return json.loads(line)["t1"]
+                except (ValueError, KeyError, TypeError):
+                    continue
+    except OSError:
+        pass
+    return 0
+
+
+def stored(path):
+    """[(start, line)] of a file, without parsing the lines: the history can be 50 MB."""
+    try:
+        with open(path, errors="replace") as f:
+            return [(int(m.group(1)) if (m := re.search(r'"t0":(\d+)', x[:60])) else 0, x) for x in f if x.endswith("\n")]
+    except FileNotFoundError:                # any other error goes to the caller, who is about to replace the file
+        return []
+
+
+def prune(c):
+    """The only place that deletes anything: when all files together reach HISTORY_MAX_MB, the oldest HISTORY_PRUNE_MB
+    of hours and days go, more than once if the limit was lowered. By size alone, never by age: a clock that was wrong
+    once would make everything look too old. Charges and predictions stay: they are small, and the estimates learn
+    from them."""
+    names = ("history.jsonl", "days.jsonl", "rollups.jsonl", "charges.jsonl", "predictions.jsonl")
+    paths = [p for p in (os.path.join(c["STATE_DIR"], n) for n in names) if os.path.exists(p)]
+    most, step = (setting(c, k) * 1_000_000 for k in ("HISTORY_MAX_MB", "HISTORY_PRUNE_MB"))
+    over = sum(os.path.getsize(p) for p in paths) - most
+    if over < 0:
+        return
+    due = (over // step + 1) * step
+    rows = sorted((t0, p, line) for p in paths if p.endswith(names[:2]) for t0, line in stored(p))
+    gone = i = 0
+    while i < len(rows) and gone < due:
+        gone += len(rows[i][2])
+        i += 1
+    for path in sorted({p for _t0, p, _line in rows[:i]}, reverse=True):       # the hours first
+        replace_file(path, [line for _t0, p, line in rows[i:] if p == path])
+
+
+def utc_day(r):
+    return r["t0"] // 86400
+
+
+def moving(c, detail=None):
+    """(hours on their way into the history, whether they are out of the detail already); (None, False) if none are."""
+    try:
+        with open(os.path.join(c["STATE_DIR"], "moving.json")) as f:
+            m = json.load(f)
+    except FileNotFoundError:
+        return None, False
+    return m["rows"], m["last"] not in (detail_rows(c, strict=True) if detail is None else detail)
+
+
+def add_history(path, rows):
+    """Put hours into the history, in order of time, leaving out the ones that a cut left there before."""
+    first = min(r["t0"] for r in rows)
+    near = read_rows(path, max(1, first - 86400), ordered=True, strict=True)
+    there = {dump(r) for r in near}
+    new = sorted((r for r in rows if dump(r) not in there), key=lambda r: (r["t0"], r["t1"]))
+    if not new:
+        return
+    if not near or new[0]["t0"] >= near[-1]["t0"]:
+        append_lines(path, [dump(r) for r in new])
+    else:                                    # the clock was ahead before, or is behind now
+        replace_file(path, [x for _t0, x in sorted(stored(path) + [(r["t0"], dump(r)) for r in new])])
+
+
+def update_days(hist, daily, rows):
+    """Make the days anew that `rows` belong to, and any that are missing, from the hours."""
+    old = read_rows(daily, strict=True)
+    todo = {utc_day(r) for r in rows}
+    todo |= {t0 // 86400 for t0, _line in stored(hist)} - {utc_day(r) for r in old}
+    hours = [r for r in read_rows(hist, max(1, min(todo) * 86400), ordered=True, strict=True) if utc_day(r) in todo]
+    new = [r for r in old if utc_day(r) not in todo] + coarse(hours, 86400, 14400)
+    replace_file(daily, [dump(r) for r in sorted(new, key=lambda r: (r["t0"], r["t1"]))])
+
+
+def finish_move(c):
+    """The second half of thin(), again after a cut: every step can be repeated."""
+    rows, out = moving(c)
+    if rows is None:
+        return
+    if out and rows:
+        hist, daily = (os.path.join(c["STATE_DIR"], n) for n in ("history.jsonl", "days.jsonl"))
+        add_history(hist, rows)
+        update_days(hist, daily, rows)
+    os.unlink(os.path.join(c["STATE_DIR"], "moving.json"))
+
+
+def thin(c, force=False):
+    """All but the last DETAIL_DAYS of recorded time goes into history.jsonl in steps of an hour, and from there, as
+    well, into days.jsonl in steps of a day (UTC), which makes a year quick to read. Runs when a day's worth is due.
+    Nothing here trusts the clock, which can be years off after a flat battery: what moves is what was written first,
+    and rows are told apart by what is in them, not by their time. The hours are in moving.json from before they leave
+    the detail until they are in the history, so a cut or a full disk at any point loses nothing."""
+    paths = detail_paths(c)
+    main = paths[-1]
+    finish_move(c)
+    if len(paths) > 1:                           # rotated by versions before 0.2.0
+        replace_file(main, [dump(r) for r in detail_rows(c, strict=True)])
+        for p in paths[:-1]:
+            os.unlink(p)
+    try:
+        with open(main, errors="replace") as f:
+            first = line_t1(f.readline())
+    except OSError:
+        return False
+    if not force and first is not None and 0 <= last_t1(main) - first < (DETAIL_DAYS + 1) * 86400:
+        return False                             # a quick look only; what counts is the time recorded
+    rows = read_rows(main, strict=True)
+    secs = [min(r["t1"] - r["t0"], 86400) for r in rows]
+    if not force and sum(secs) < (DETAIL_DAYS + 1) * 86400:
+        return False
+    i, left = len(rows), DETAIL_DAYS * 86400
+    while i and left >= secs[i - 1]:
+        i -= 1
+        left -= secs[i]
+    while 0 < i < len(rows) and rows[i - 1]["t0"] // 3600 == rows[i]["t0"] // 3600:
+        i -= 1                                   # whole hours only, or the next run would split one
+    if i:
+        replace_file(os.path.join(c["STATE_DIR"], "moving.json"), [dump({"last": rows[i - 1], "rows": coarse(rows[:i])})])
+        replace_file(main, [dump(r) for r in rows[i:]])
+        finish_move(c)
+    prune(c)
+    return True
+
+
+# Everything that shows history goes through load_rollups, load_charges and load_predictions, so that the files
+# behind them can become something else (a database) without touching the rest.
+
+def load_rollups(c, since_ts=0, by_day=False):
+    """(rows in order, the daemon's live state). by_day: days instead of hours where the detail is gone."""
+    hist, daily = (os.path.join(c["STATE_DIR"], n) for n in ("history.jsonl", "days.jsonl"))
+    rows = detail_rows(c, since_ts)
+    try:
+        hours, out = moving(c)
+    except (OSError, ValueError, KeyError):
+        hours, out = None, False
+    days = read_rows(daily, since_ts, ordered=True) if by_day and not out else []
+    have = {utc_day(r) for r in days}
+    old = [r for r in read_rows(hist, max(since_ts, max(have, default=0) * 86400), ordered=True) if utc_day(r) not in have]
+    if out:                                      # cut on their way into the history
+        there = {dump(r) for r in old}
+        old += [r for r in hours if r["t1"] >= since_ts and dump(r) not in there]
+    rows = days + old + rows
     live = None
     try:
         with open(os.path.join(c["RUN_DIR"], "current.json")) as f:
@@ -1325,6 +1989,24 @@ def load_rollups(c, since_ts=0):
         pass
     rows.sort(key=lambda r: r.get("t0", 0))
     return rows, live
+
+
+def load_charges(c, since_ts=0):
+    """Every charge, the one that is running last."""
+    rows = read_rows(os.path.join(c["STATE_DIR"], "charges.jsonl"), since_ts)
+    try:
+        with open(os.path.join(c["STATE_DIR"], "charge-now.json")) as f:
+            r = json.load(f)
+        rows += [x for x in r.pop("wait", []) if x["t1"] >= since_ts and not any(y["t0"] == x["t0"] for y in rows)]
+        if r and r["t1"] >= since_ts and not any(x["t0"] == r["t0"] for x in rows):
+            rows.append(dict(r, running=1))
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return rows
+
+
+def load_predictions(c, since_ts=0):
+    return read_rows(os.path.join(c["STATE_DIR"], "predictions.jsonl"), since_ts)
 
 
 def find_since(rows, mode):
@@ -1346,7 +2028,7 @@ def merge(rows):
     tot["t1"] = rows[-1]["t1"] if rows else 0
     tot["meas"]["cc_mAh"] = None
     for r in rows:
-        for k in ("awake_s", "susp_s", "plug_s", "self_cpu_s"):
+        for k in ("awake_s", "susp_s", "plug_s", "self_cpu_s", "dis_s", "chg_s", "chg_mAh"):
             tot[k] += r.get(k, 0)
         for k, v in r.get("scr", {}).items():
             tot["scr"][k] = tot["scr"].get(k, 0) + v
@@ -1360,8 +2042,8 @@ def merge(rows):
         for k, v in r.get("comp_s", {}).items():
             add(tot["comp_s"], k, v)
         for k, v in r.get("apps", {}).items():
-            e = tot["apps"].setdefault(k, [v[0], 0.0, 0.0, 0.0])
-            for i in (1, 2, 3):
+            e = tot["apps"].setdefault(k, [v[0], 0.0, 0.0, 0.0, 0.0])
+            for i in range(1, min(len(v), len(e))):
                 e[i] += v[i]
         for k, v in r.get("wake", {}).items():
             e = tot["wake"].setdefault(k, [0, 0, 0, 0])
@@ -1373,6 +2055,28 @@ def merge(rows):
     return tot
 
 
+def charge_limit(src):
+    """(limit % or None, can one be set here?). The threshold sits on the battery or the charger, or is the
+    value Settings saved (a phone whose limit is kept by a service). None while charging to 100 % this once."""
+    can = os.path.exists(P("/usr/share/omamobile/charge-limit.conf"))
+    for d in [src.battery] + src.chargers:
+        v = rdi(d + "/charge_control_end_threshold") if d else None
+        if v is not None:
+            return (v if 0 < v < 100 else None), True
+    if not can or os.path.exists(P("/etc/omamobile/charge-once")):
+        return None, can
+    v = rdi(P("/etc/omamobile/charge-limit"))
+    return (v if v is not None and 0 < v < 100 else None), can
+
+
+def held_at_limit():
+    """The service that keeps the limit switches the charger's input off, so the cable looks unplugged."""
+    try:
+        return json.loads(rd(P("/run/omamobile-charge-limit/state.json")) or "{}").get("state") == "holding"
+    except (ValueError, AttributeError):
+        return False
+
+
 def battery_now(c):
     src = Sources(c)
     b = src.battery
@@ -1380,18 +2084,27 @@ def battery_now(c):
         return None
     ua = rdi(b + "/current_now")
     st = rd(b + "/status")
+    temp = rdi(b + "/temp")
     on, bright = screen_state(src)
+    plug = any(rd(d + "/online") == "1" for d in src.chargers)
+    way = Direction(os.path.join(c["STATE_DIR"], "current-sign"))
+    bat = {"ua": ua, "status": st}
+    limit, can = charge_limit(src)
+    flow = way.charging_ma(bat, plug)
     return {"capacity": rdi(b + "/capacity"), "status": st,
             "current_mA": None if ua is None else round(ua / 1000.0, 1),
             "voltage_V": None if rdi(b + "/voltage_now") is None else round(rdi(b + "/voltage_now") / 1e6, 3),
-            "temp_C": None if rdi(b + "/temp") is None else rdi(b + "/temp") / 10.0,
-            "plugged": any(rd(d + "/online") == "1" for d in src.chargers),
+            "temp_C": None if temp is None or temp_stuck(temp) else temp / 10.0,
+            "plugged": plug, "discharging": way.discharging(bat, plug),
+            "limit": limit, "can_limit": can, "held": limit is not None and held_at_limit(),
+            "flow_mA": None if flow is None else round(flow, 1),       # + = into the battery, whatever the driver says
             "screen_on": on, "brightness": round(bright, 3)}
 
 
 def report(c, hours=None, since=None, top=10):
     prof, ppath, how = load_profile(c)
-    rows, live = load_rollups(c)
+    rows, live = load_rollups(c, clocks()[0] - max(45 * 24, hours or 0) * 3600)
+    rows = [r for r in rows if r["t0"] <= clocks()[0] + 60]      # not what a clock that was ahead left
     start = 0
     label = "all data"
     if since:
@@ -1459,6 +2172,193 @@ def report(c, hours=None, since=None, top=10):
                       "running": bool(live and os.path.exists(P("/proc/%s" % live.get("pid"))))},
     }
     return out
+
+
+# ---------------------------------------------------------------- the battery page's data
+
+def on_battery(r):
+    """Share of a rollup's time the phone ran from its battery (0..1)."""
+    span = r.get("awake_s", 0) + r.get("susp_s", 0)
+    if span <= 0:
+        return 0.0
+    if "dis_s" in r:
+        return min(1.0, r["dis_s"] / span)
+    # rollups before 0.2.0: only the cable is known (their status could be inverted), and a level that fell
+    return 1.0 if r.get("plug_s", 0) < span / 2 or r.get("meas", {}).get("cap_drop", 0) > 1 else 0.0
+
+
+def levels(rows, now=None):
+    """[[time, level %, sure]]: from the track, or for older rollups worked out from the plug / unplug levels
+    and the drops between them (sure = 0 where that is an estimate)."""
+    pts = []
+    anchors = [(e[1], e[2]) for r in rows for e in r.get("events", []) if len(e) > 2 and e[2] is not None]
+    anchors += [(r["t0"], r["cap0"]) for r in rows if r.get("cap0") is not None]
+    if now is not None and rows:
+        anchors.append((rows[-1]["t1"], now))
+    anchors.sort()
+    lvl = None
+    for i, r in enumerate(rows):
+        if r.get("trk"):
+            if r.get("cap0") is not None:
+                pts.append([r["t0"], r["cap0"], 1])
+            for off, dur, cap, _fl, _ma in r["trk"]:
+                if cap is not None:
+                    pts.append([min(r["t1"], r["t0"] + off + dur), cap, 1])
+                    lvl = cap
+            continue
+        drop = r.get("meas", {}).get("cap_drop", 0)
+        # levels before the first anchor: walk back from it
+        nxt = next((a for a in anchors if a[0] >= r["t1"] - 1), None)
+        if lvl is None:
+            if nxt is None:
+                continue
+            before = sum(x.get("meas", {}).get("cap_drop", 0) for x in rows[i:] if x["t1"] <= nxt[0] + 1)
+            lvl = nxt[1] + before if on_battery(r) else nxt[1]
+            lvl = min(100, lvl)
+            pts.append([r["t0"], lvl, 0])
+        if on_battery(r):
+            lvl = max(0, lvl - drop)
+        elif nxt is not None and nxt[1] > lvl:       # charging: straight to the next known level
+            f = (r["t1"] - r["t0"]) / max(1.0, nxt[0] - r["t0"])
+            lvl = lvl + (nxt[1] - lvl) * min(1.0, f)
+        for e in r.get("events", []):
+            if len(e) > 2 and e[2] is not None:
+                lvl = e[2]
+        pts.append([r["t1"], round(lvl, 1), 0])
+    out = []
+    for p in pts:                                    # keep the corners only
+        if len(out) >= 2 and out[-1][1] == p[1] == out[-2][1] and out[-1][2] == p[2]:
+            out[-1] = p
+        elif not out or out[-1] != p:
+            out.append(p)
+    return out
+
+
+def bands(rows):
+    """Stretches of screen on, asleep and charging: {name: [[from, to, sure]]}."""
+    out = {"screen": [], "sleep": [], "charge": []}
+
+    def put(k, a, b, sure):
+        o = out[k]
+        if b <= a:
+            return
+        if o and a - o[-1][1] <= 5 and o[-1][2] == sure:
+            o[-1][1] = b
+        else:
+            o.append([a, b, sure])
+    for r in rows:
+        if r.get("trk"):
+            for off, dur, _cap, fl, _ma in r["trk"]:
+                a, b = r["t0"] + off, min(r["t1"], r["t0"] + off + dur)
+                for k, bit in (("screen", T_SCREEN), ("sleep", T_SLEEP), ("charge", T_CHARGE)):
+                    if fl & bit:
+                        put(k, a, b, 1)
+            continue
+        span = max(1.0, r["t1"] - r["t0"])
+        if r.get("scr", {}).get("on_s", 0) > span / 2:
+            put("screen", r["t0"], r["t1"], 0)
+        if r.get("susp_s", 0) > span / 2:
+            put("sleep", r["t0"], r["t1"], 0)
+        if not on_battery(r):
+            put("charge", r["t0"], r["t1"], 0)
+    return out
+
+
+def timeline(c, hours=24.0, bucket=0, before=0.0, top=40):
+    """What the battery page draws. `bucket` merges rollups into steps of that many seconds (0 = as recorded).
+    `before` adds that many hours in front with totals only, for a comparison."""
+    prof, _ppath, _how = load_profile(c)
+    end = clocks()[0]
+    if hours > 60 * 24:
+        top = min(top, 15)
+    start = end - hours * 3600
+    rows, live = load_rollups(c, start - before * 3600, by_day=hours > 60 * 24)
+    rows = [r for r in rows if r.get("t1", 0) > r.get("t0", 0) and r["t1"] > 1.7e9 and r["t0"] <= end + 60]
+    for r in rows:                       # a window that began before the clock was right
+        r["t0"] = max(r["t0"], int(r["t1"] - r.get("awake_s", 0) - r.get("susp_s", 0) - 60))
+    if hours > 60 * 24 and rows:         # a year that has only begun: what there is, a month at least
+        start = max(start, min(end - 30 * 86400, rows[0]["t0"]))
+    now = battery_now(c)
+    if now:
+        near = rows if hours <= 60 * 24 and hours >= 12 else load_rollups(c, end - PACE_BACK_S)[0]
+        now["est"] = estimate([pace_row(r, prof.capacity()) for r in near], end, now["capacity"], now["plugged"], now["flow_mA"],
+                              prof.capacity(), now["limit"])
+    lv = levels(rows, (now or {}).get("capacity") if live else None)
+    old = [r for r in rows if r["t1"] <= start]
+    rows = [r for r in rows if r["t1"] > start]
+    groups = []
+    for r in rows:
+        # never merge charging with discharging: their numbers mean different things
+        key = (int(r["t0"] // bucket) if bucket else r["t0"], on_battery(r) >= 0.5)
+        if groups and groups[-1][0] == key:
+            groups[-1][1].append(r)
+        else:
+            groups.append((key, [r]))
+    parts, apps, wakes = [], [], []
+    pi, ai, wi = {}, {}, {}
+
+    def idx(table, index, key, row):
+        if key not in index:
+            index[key] = len(table)
+            table.append(row)
+        return index[key]
+    # one list of apps for the whole range, the biggest first; the rest goes into "(other)"
+    tot = {}
+    for r in rows:
+        f = on_battery(r)
+        for k, v in r.get("apps", {}).items():
+            e = tot.setdefault(k, [v[0], 0.0])
+            e[1] += v[3] * f
+    keep = {k for k, _v in sorted(tot.items(), key=lambda kv: -kv[1][1])[:top]}
+    for k in sorted(keep, key=lambda k: -tot[k][1]):
+        idx(apps, ai, k, [k, tot[k][0]])
+    out = []
+    for _key, g in groups:
+        m = merge(g)
+        f = sum(on_battery(r) * (r.get("awake_s", 0) + r.get("susp_s", 0)) for r in g) / max(
+            1e-9, m["awake_s"] + m["susp_s"])
+        meas = m["meas"]["cc_mAh"] if m["meas"]["cc_mAh"] is not None else m["meas"]["int_mAh"]
+        if any("dis_s" not in r and r.get("plug_s", 0) > (r.get("awake_s", 0) + r.get("susp_s", 0)) / 2 for r in g):
+            meas = m["meas"]["cap_drop"] / 100.0 * (prof.capacity() or 0)
+        b = {"t0": g[0]["t0"], "t1": g[-1]["t1"], "bat": round(f, 2), "mAh": round(meas, 1), "drop": m["meas"]["cap_drop"],
+             "in": round(sum(r.get("chg_mAh", 0) for r in g), 1),
+             "on": round(m["scr"]["on_s"]), "awake": round(m["awake_s"]), "susp": round(m["susp_s"]),
+             "sok": m["susp"].get("success", 0), "sfail": m["susp"].get("fail", 0)}
+        if f > 0:
+            b["p"] = [[idx(parts, pi, k, k), round(v * f, 2), round(m["comp_s"].get(k, 0))]
+                      for k, v in m["comp"].items() if v * f >= 0.005]
+            rest, al = [0.0, 0.0, 0.0, 0.0], []
+            for k, v in m["apps"].items():
+                e = [v[3] * f, v[1], v[2], v[4]]
+                if k not in keep:
+                    rest = [x + y for x, y in zip(rest, e, strict=True)]
+                elif e[0] >= 0.005 or e[1] >= 1:
+                    al.append([ai[k], round(e[0], 2), round(e[1]), round(e[2]), round(e[3])])
+            if any(rest):
+                k = "(other)"
+                n = idx(apps, ai, k, [k, "other"])
+                hit = next((x for x in al if x[0] == n), None)
+                if hit:
+                    hit[1:] = [round(x + y, 2) for x, y in zip(hit[1:], rest, strict=True)]
+                else:
+                    al.append([n, round(rest[0], 2), round(rest[1]), round(rest[2]), round(rest[3])])
+            b["a"] = al
+        wl = [[idx(wakes, wi, k, k), v[0], v[1], v[2]] for k, v in m["wake"].items() if v[0] or v[2] >= 1000]
+        if wl:
+            b["w"] = wl
+        out.append(b)
+    prev = []
+    for r in old:
+        f = on_battery(r)
+        if f:
+            prev.append([r["t0"], r["t1"], round(r.get("meas", {}).get("int_mAh", 0), 1), r["meas"].get("cap_drop", 0),
+                         round(r.get("scr", {}).get("on_s", 0))])
+    evs = [[e[0], e[1], e[2]] for r in rows for e in r.get("events", []) if e[1] >= start]
+    return {"schema": TIMELINE_SCHEMA, "version": VERSION, "generated": int(end), "from": int(start), "to": int(end),
+            "capacity_mAh": prof.capacity(), "now": now,
+            "running": bool(live and os.path.exists(P("/proc/%s" % live.get("pid")))),
+            "level": [x for x in lv if x[0] >= start - 3600], "bands": bands(rows), "events": evs,
+            "parts": parts, "apps": apps, "wakes": wakes, "buckets": out, "before": prev}
 
 
 # ---------------------------------------------------------------- text output
@@ -1530,11 +2430,85 @@ def print_sessions(r):
         print("%-7s %s  %s%%" % (e["event"], time.strftime("%m-%d %H:%M", time.localtime(e["time"])), e["capacity"]))
 
 
+def accuracy(c, hours=None):
+    """Compare every logged prediction with what happened.
+
+    full: the time until the level reached the goal in that same charge. Charges that were cut short can't tell.
+    left: nobody runs the battery flat every day, so the time on battery until the next cable is taken, if the level fell by
+    10 points or more by then, and extended to empty at that same pace. Error = predicted / real - 1."""
+    since = clocks()[0] - hours * 3600 if hours else 0
+    preds, charges = load_predictions(c, since), load_charges(c, since)
+    rows = load_rollups(c, since)[0] if any(p["k"] == "left" for p in preds) else []
+    ends = []                                # stretches on battery: (from, to, level at the end)
+    for r in rows:
+        if on_battery(r) < 0.5 or r.get("cap1") is None:
+            ends.append(None)
+        elif ends and ends[-1] and r["t0"] - ends[-1][1] < 900:
+            ends[-1] = (ends[-1][0], r["t1"], r["cap1"])
+        else:
+            ends.append((r["t0"], r["t1"], r["cap1"]))
+    ends = [e for e in ends if e]
+    out = []
+    for p in preds:
+        t, real = p["t0"], None
+        if p["k"] == "full":
+            ch = next((x for x in charges if x["t0"] - 60 <= t <= x["t1"]), None)
+            hit = next((x["t0"] + q[0] for x in [ch] if x for q in x["pts"] if q[1] >= p["goal"] and x["t0"] + q[0] >= t), None)
+            real = hit - t if hit else None
+        else:
+            e = next((x for x in ends if x[0] - 60 <= t <= x[1]), None)
+            if e and p["cap"] - e[2] >= 10:
+                real = (e[1] - t) * p["cap"] / (p["cap"] - e[2])
+        if real and real >= 300:
+            out.append({"t": t, "k": p["k"], "cap": p["cap"], "said": p["s"], "real": round(real), "err": round(p["s"] / real - 1, 3)})
+
+    def stats(x):
+        if not x:
+            return {"n": 0}
+        a = sorted(abs(q["err"]) for q in x)
+        e = sorted(q["err"] for q in x)
+        return {"n": len(x), "typical_error_pct": round(100 * a[len(a) // 2], 1), "worst_10th_pct": round(100 * a[int(len(a) * 0.9)], 1),
+                "leaning_pct": round(100 * e[len(e) // 2], 1)}
+    res = {"schema": "omamobile-battery-accuracy/1", "predictions": len(preds), "compared": out}
+    for k in ("left", "full"):
+        g = [q for q in out if q["k"] == k]
+        res[k] = dict(stats(g), logged=sum(1 for p in preds if p["k"] == k),
+                      bands={n: stats([q for q in g if lo <= q["cap"] < hi])
+                              for n, lo, hi in (("0-49", 0, 50), ("50-79", 50, 80), ("80-100", 80, 101))})
+    return res
+
+
+def print_accuracy(a):
+    for k, name in (("left", "time left"), ("full", "time to full")):
+        r = a[k]
+        print("%s: %d said, %d can be checked" % (name, r["logged"], r["n"]))
+        for n, b in [("all", r)] + sorted(r["bands"].items()):
+            if b["n"]:
+                print("  %-7s %4d   typically %5.1f %% off, worst tenth %5.1f %%, leaning %+.1f %% (+ = said too long)" % (
+                    n, b["n"], b["typical_error_pct"], b["worst_10th_pct"], b["leaning_pct"]))
+
+
+def print_charges(rows):
+    for r in rows:
+        ch = r.get("charger") or {}
+        print("%s  %3d%% -> %3d%%  %-8s %5.0f mAh  %s%s%s" % (
+            time.strftime("%Y-%m-%d %H:%M", time.localtime(r["t0"])), r["cap0"], r["cap1"], fmt_d(r["t1"] - r["t0"]), r["mAh"],
+            ch.get("type") or "?", " %d mA" % ch["ma"] if "ma" in ch else "",
+            "  running" if r.get("running") else "  end not seen" if r.get("cut") else ""))
+    if not rows:
+        print("no charges recorded yet")
+
+
 def cmd_status(c):
     prof, ppath, how = load_profile(c)
-    rows, live = load_rollups(c)
+    rows, live = load_rollups(c, clocks()[0] - 7 * 86400)
     print("omamobile-battery %s; profile %s (%s, %s)" % (VERSION, prof.name, ppath, how))
-    print("state: %s (%d rollups)" % (c["STATE_DIR"], len([r for r in rows if r is not (live or {}).get("window")])))
+    files = {n: os.path.getsize(p) for n, p in ((n, os.path.join(c["STATE_DIR"], n)) for n in (
+        "rollups.jsonl", "history.jsonl", "days.jsonl", "charges.jsonl", "predictions.jsonl")) if os.path.exists(p)}
+    print("state: %s (%d rollups in the last 7 days; %.1f of %d MB: %s)" % (
+        c["STATE_DIR"], len([r for r in rows if r is not (live or {}).get("window")]), sum(files.values()) / 1e6,
+        setting(c, "HISTORY_MAX_MB"),
+        ", ".join("%s %d kB" % (n.split(".")[0], v / 1000) for n, v in files.items()) or "no files"))
     if live:
         up = live["uptime_mono_s"] - live["started_mono_s"]
         running = os.path.exists(P("/proc/%s" % live.get("pid")))
@@ -1617,6 +2591,43 @@ def cmd_profile(c, args):
     return 0
 
 
+def cmd_config(c, args):
+    """config get | config set NAME VALUE | config reset NAME: the settings with a range, for the Settings app."""
+    names = {v[0]: k for k, v in RANGES.items()}
+    user = {k: v for k, v in read_conf(USER_CONF_PATH).items() if k in RANGES}
+    if args == ["get"] or not args:
+        print(json.dumps(dict({"available": True}, **{n: setting(c, k) for n, k in names.items()},
+                              changed=[n for n, k in names.items() if k in user],
+                              range={n: [RANGES[k][1], int(DEFAULTS[k]), RANGES[k][2]] for n, k in names.items()}), separators=(",", ":")))
+        return 0
+    if len(args) == 3 and args[0] == "set" and args[1] in names:
+        k = names[args[1]]
+        if not in_range(k, args[2]):
+            print("%s takes a whole number from %d to %d" % (args[1], RANGES[k][1], RANGES[k][2]), file=sys.stderr)
+            return 2
+        # what would count anyway isn't stored: a new default then reaches everyone who never changed it, and setting the
+        # default is a reset
+        if int(args[2]) == setting(dict(DEFAULTS, **read_conf(CONF_PATH)), k):
+            user.pop(k, None)
+        else:
+            user[k] = str(int(args[2]))
+    elif len(args) == 2 and args[0] == "reset" and args[1] in names:
+        user.pop(names[args[1]], None)
+    else:
+        print("usage: omamobile-battery config get | set NAME VALUE | reset NAME (%s)" % ", ".join(names), file=sys.stderr)
+        return 2
+    try:
+        if user:
+            replace_file(USER_CONF_PATH, ["# Written by the Settings app; settings of your own go into battery-stats.conf\n"]
+                         + ["%s=%s\n" % x for x in sorted(user.items())])
+        elif os.path.exists(USER_CONF_PATH):
+            os.unlink(USER_CONF_PATH)
+    except OSError as e:
+        print("cannot save the setting: %s" % e, file=sys.stderr)
+        return 1
+    return 0
+
+
 def cmd_flush(c):
     try:
         with open(os.path.join(c["RUN_DIR"], "current.json")) as f:
@@ -1635,7 +2646,10 @@ def main(argv):
     rest = argv[1:] if argv and not argv[0].startswith("-") else argv
     if cmd == "profile":
         return cmd_profile(c, rest)
+    if cmd == "config":
+        return cmd_config(c, rest)
     hours, since, top, js = None, None, 10, False
+    bucket, before = 0, 0.0
     i = 0
     while i < len(rest):
         a = rest[i]
@@ -1647,6 +2661,12 @@ def main(argv):
             i += 2
         elif a == "-n" and i + 1 < len(rest):
             top = int(rest[i + 1])
+            i += 2
+        elif a == "--bucket" and i + 1 < len(rest):
+            bucket = max(0, int(rest[i + 1]))
+            i += 2
+        elif a == "--before" and i + 1 < len(rest):
+            before = max(0.0, float(rest[i + 1]))
             i += 2
         elif a == "--json":
             js = True
@@ -1670,6 +2690,16 @@ def main(argv):
         else:
             print_now(n)
         return 0 if n else 1
+    if cmd in ("charges", "accuracy"):
+        d = load_charges(c, clocks()[0] - hours * 3600 if hours else 0) if cmd == "charges" else accuracy(c, hours)
+        if js:
+            print(json.dumps(d, separators=(",", ":")))
+        else:
+            (print_charges if cmd == "charges" else print_accuracy)(d)
+        return 0
+    if cmd == "timeline":
+        print(json.dumps(timeline(c, hours or 24.0, bucket, before), separators=(",", ":")))
+        return 0
     if cmd == "sample":
         src = Sources(c)
         a = snapshot(src)

@@ -40,7 +40,7 @@ omb.wakeup_snapshot(src.wakeup)
 acc.labeler.refresh_hyprland()
 acc.gpu.discover(prev["procs"].keys(), full=True)
 roll = time.process_time() - t0
-ip, io = float(c["SAMPLE_INTERVAL"]), float(c["SAMPLE_INTERVAL_SCREEN_OFF"])
+ip, io = (float(omb.setting(c, k)) for k in ("SAMPLE_INTERVAL", "SAMPLE_INTERVAL_SCREEN_OFF"))
 ri = float(c["ROLLUP_INTERVAL"])
 print("processes %d, gpu clients %d, setup %.1f ms" % (len(prev["procs"]), len(acc.gpu.fds), setup * 1000))
 print("per sample %.1f ms CPU; per rollup extra %.1f ms" % (per * 1000, roll * 1000))
