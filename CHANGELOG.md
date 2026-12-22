@@ -3,6 +3,10 @@
 What changes for someone using the phone, newest first. A version is what `pacman -Q` shows (without the
 final `-1`). Features raise the middle number, fixes the last.
 
+## 0.2.1 (unreleased)
+
+- Time left follows a sudden heavy load, such as maps after a quiet day, within half an hour instead of several hours. Before, it could promise more than twice the time that was left.
+
 ## 0.2.0 (unreleased)
 
 - Keeps the battery level over time, with when the screen was on, when the phone slept and when it charged: this is what the new Battery tab in the system monitor draws.

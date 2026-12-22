@@ -640,6 +640,21 @@ ok(omb.ChargeLog(cc_).rec is None, "half a file from a power cut is no charge")
 row_ = lambda t, bat, pct, put=0.0: (t, t + 600, bat, pct, put)  # noqa: E731
 e_ = omb.estimate([row_(END - 7200 + i * 600, True, 2.0) for i in range(12)], END, 60, False, -300.0, 3800)
 ok(e_["k"] == "left" and abs(e_["s"] - 5 * 3600) < 5, "12 % an hour at 60 %: 5 h left")
+def maps_(mins, share):
+    """A quiet day at 1 % an hour, then maps at 20 %; the battery holds `share` of its profile. Hours said at 50 %."""
+    lv_, at_, out_ = 100.0, 0, []
+    for secs, rate in [(900, 1.0)] * 48 + [(300, 20.0)] * (mins // 5):
+        was, lv_ = lv_, lv_ - rate * secs / 3600
+        out_.append((at_, at_ + secs, True, (was - lv_) * share, 0, round(was) - round(lv_)))
+        at_ += secs
+    got = omb.estimate(out_, at_, 50, False, -900.0, 3800)
+    return got["s"] / 3600, got["secs"]
+
+
+said_ = {(m, s): maps_(m, s) for m in (0, 30, 60, 120) for s in (1.0, 0.77)}
+ok(all(2.2 < said_[m, s][0] < 2.9 and said_[m, s][1] == 1800 for m in (30, 60, 120) for s in (1.0, 0.77)),
+   "maps after a quiet day: from half an hour on it says what is left, also when the battery holds less than its profile (%s)" % said_)
+ok(said_[0, 1.0][0] > 45 and said_[0, 1.0][1] == 10800, "a quiet day: one per cent more or less in half an hour changes nothing")
 ok(omb.estimate([row_(END - 600, True, 2.0)], END, 60, False, -300.0, 3800) is None, "ten minutes on battery are too little to tell")
 e_ = omb.estimate([], END, 40, True, 1900.0, 3800, 80)
 ok(e_ == {"k": "full", "s": 2880, "goal": 80, "mA": 1900}, "40 to a limit of 80 % at 1900 mA: 48 min")

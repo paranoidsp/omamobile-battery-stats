@@ -41,7 +41,7 @@ import signal
 import sys
 import time
 
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 SCHEMA = "omamobile-battery-stats/1"
 TIMELINE_SCHEMA = "omamobile-battery-timeline/1"
 ROOT = os.environ.get("OMB_ROOT", "")
@@ -1421,14 +1421,33 @@ class ChargeLog:
 
 
 PACE_S, PACE_BACK_S = 3 * 3600, 12 * 3600       # time left: the last 3 hours on battery, from the last 12
+HEAVY_S, HEAVY_DROP = 1800, 5                   # ... and the last half hour, by the level once that went down 5 %
 
 
 def pace_row(r, capacity):
-    """(t0, t1, on battery?, % used, mAh put in) of a rollup."""
+    """(t0, t1, on battery?, % used by the current, mAh put in, % used by the level) of a rollup."""
     bat = on_battery(r) >= 0.5
     m = r.get("meas", {})
     mah = m.get("cc_mAh") if m.get("cc_mAh") is not None else m.get("int_mAh", 0)
-    return (r["t0"], r["t1"], bat, mah * 100.0 / capacity if capacity and mah and mah > 0 else m.get("cap_drop", 0), r.get("chg_mAh", 0))
+    drop = m.get("cap_drop") or 0
+    return (r["t0"], r["t1"], bat, mah * 100.0 / capacity if capacity and mah and mah > 0 else drop, r.get("chg_mAh", 0), drop)
+
+
+def heavy_pace(pace, t):
+    """% an hour over the last half hour on battery, and its seconds. When that is more than the longer look back says, it
+    counts alone: after a quiet day, an hour of maps must not promise four hours where two and a half are left. The
+    level corrects a battery that holds less than its profile says."""
+    use = drop = secs = 0.0
+    for a, b, bat, pct, _in, *level in reversed(pace):
+        if secs >= HEAVY_S or t - b > PACE_BACK_S:
+            break
+        if bat:
+            use += pct
+            drop += sum(level)
+            secs += b - a
+    if secs < HEAVY_S * 0.9:
+        return 0.0, secs
+    return max(use, drop if drop >= HEAVY_DROP else 0.0) * 3600 / secs, secs
 
 
 def charge_secs(level, goal, capacity, ma):
@@ -1452,7 +1471,7 @@ def estimate(pace, t, level, plug, ma, capacity, limit=None):
         return None
     if not plug:
         use = weight = secs = 0.0
-        for a, b, bat, pct, _in in reversed(pace):
+        for a, b, bat, pct, _in, *_level in reversed(pace):
             if secs >= PACE_S or t - b > PACE_BACK_S:
                 break
             if not bat:
@@ -1463,13 +1482,15 @@ def estimate(pace, t, level, plug, ma, capacity, limit=None):
             secs += b - a
         if secs < 1200 or use <= 0:
             return None
-        rate = use * 3600 / weight
+        rate, heavy = use * 3600 / weight, heavy_pace(pace, t)
+        if heavy[0] > rate * 1.05:
+            rate, secs = heavy
         return {"k": "left", "s": round(level / rate * 3600), "rate": round(rate, 3), "secs": round(secs)}
     goal = limit or 100
     if ma is None or ma <= 5 or level >= goal:
         return None
     mah = secs = 0.0
-    for a, b, bat, _pct, put in reversed(pace):
+    for a, b, bat, _pct, put, *_level in reversed(pace):
         if secs >= 900 or bat or t - b > 600 or not put > 0:
             break
         mah += put
