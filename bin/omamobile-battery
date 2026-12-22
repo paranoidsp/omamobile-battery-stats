@@ -7,6 +7,9 @@
   omamobile-battery apps|components|wakeups [same options]
   omamobile-battery sessions [-H HOURS]   charge / discharge sessions
   omamobile-battery now [--json]          battery reading right now
+  omamobile-battery timeline [-H HOURS] [--bucket S] [--before HOURS]
+                                 the battery page's data (JSON): level, screen / sleep / charging, and
+                                 what used power in every bucket (0 = as recorded)
   omamobile-battery status                daemon, profile, data files, measured overhead
   omamobile-battery flush                 ask the daemon to write its RAM window to disk now
   omamobile-battery daemon                the collector (omamobile-battery-stats.service)
@@ -28,14 +31,12 @@ import glob
 import json
 import os
 import signal
-import struct
-import subprocess
 import sys
 import time
-import zipfile
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 SCHEMA = "omamobile-battery-stats/1"
+TIMELINE_SCHEMA = "omamobile-battery-timeline/1"
 ROOT = os.environ.get("OMB_ROOT", "")
 SHARE = os.environ.get("OMB_SHARE", "/usr/share/omamobile-battery-stats")
 CONF_PATH = os.environ.get("OMB_CONF", "/etc/omamobile/battery-stats.conf")
@@ -45,6 +46,7 @@ DEFAULTS = {
     "SAMPLE_INTERVAL": "30",
     "SAMPLE_INTERVAL_SCREEN_OFF": "120",
     "ROLLUP_INTERVAL": "900",
+    "ROLLUP_INTERVAL_SCREEN_ON": "300",
     "SUSPEND_FLUSH_MIN_GAP": "300",
     "STATE_DIR": "/var/lib/mobile-os/battery-stats",
     "RUN_DIR": "/run/omamobile-battery-stats",
@@ -129,6 +131,7 @@ def fnmatch_any(name, patterns):
 
 def axml_events(data):
     """Minimal decoder for Android binary XML (AXML): [('start', tag, attrs) | ('end', tag) | ('text', s)]."""
+    import struct
     strings, out = [], []
     if len(data) < 8 or struct.unpack_from("<H", data, 0)[0] != 0x0003:
         raise ValueError("not binary XML")
@@ -238,6 +241,7 @@ def power_profile_from_axml(data):
 
 def overlay_info(z):
     """(priority, targetPackage) of a static RRO apk, or None."""
+    import struct
     try:
         for ev in axml_events(z.read("AndroidManifest.xml")):
             if ev[0] == "start" and ev[1] == "overlay":
@@ -251,6 +255,7 @@ def overlay_info(z):
 def profile_from_apks(apks):
     """Pick the power_profile.xml Android itself would use: the highest-priority static overlay that
     targets 'android' and carries res/xml/power_profile.xml; else framework-res.apk's own."""
+    import zipfile
     cands = []
     for path in apks:
         try:
@@ -278,6 +283,7 @@ APK_PATHS = ["/overlay", "/system/framework/framework-res.apk", "/framework/fram
 
 
 def debugfs_ls(img, path):
+    import subprocess
     r = subprocess.run(["debugfs", "-c", "-R", "ls -p " + path, img], capture_output=True, text=True, timeout=60)
     names = []
     for line in r.stdout.splitlines():
@@ -288,6 +294,7 @@ def debugfs_ls(img, path):
 
 
 def debugfs_cat(img, path, dest):
+    import subprocess
     with open(dest, "wb") as out:
         subprocess.run(["debugfs", "-c", "-R", "cat " + path, img], stdout=out, stderr=subprocess.DEVNULL, timeout=120)
     return os.path.getsize(dest) > 0
@@ -316,6 +323,7 @@ def apks_from_ext4(images, workdir):
 def lp_partitions(super_dev, slot_suffix="_a"):
     """Parse the Android dynamic-partition (LP) metadata of a super block device/image.
     Returns {name: [(offset_bytes, length_bytes), ...]} for partitions ending in slot_suffix."""
+    import struct
     with open(super_dev, "rb") as f:
         f.seek(4096)
         geo = f.read(4096)
@@ -860,11 +868,77 @@ def new_window(t):
             "scr": {"on_s": 0.0, "off_s": 0.0, "on_mAh": 0.0, "off_mAh": 0.0, "on_drop": 0, "off_drop": 0,
                     "bright_s": 0.0},
             "meas": {"int_mAh": 0.0, "cc_mAh": None, "cap_drop": 0},
-            "comp": {}, "comp_s": {}, "apps": {}, "wake": {}, "susp": {}, "events": [], "self_cpu_s": 0.0}
+            "comp": {}, "comp_s": {}, "apps": {}, "wake": {}, "susp": {}, "events": [], "self_cpu_s": 0.0,
+            "dis_s": 0.0, "chg_s": 0.0, "chg_mAh": 0.0, "trk": []}
 
 
 def add(d, k, v):
     d[k] = d.get(k, 0.0) + v
+
+
+T_SCREEN, T_PLUG, T_CHARGE, T_SLEEP = 1, 2, 4, 8        # the flags of a track entry
+
+
+class Direction:
+    """Is the battery filling or emptying? Neither the gauge's status nor its current's sign can be trusted
+    alone: our kernels up to r17 say Charging off the cable and Discharging on it whenever the charger's own
+    status is unknown, and drivers disagree about which sign means charging. But a phone without a cable is
+    always discharging, so its current then shows the driver's sign. Until that was seen once, the kernel's
+    documented sign (negative = discharging) holds. The learned sign is kept across restarts."""
+
+    MIN_UA = 5000            # below this the reading is noise
+
+    def __init__(self, path=None):
+        self.path = path
+        self.votes = 0       # > 0: discharging is negative
+        v = rd(path) if path else None
+        if v in ("1", "-1"):
+            self.votes = 3 * int(v)
+
+    def learn(self, bat, plug):
+        ua = bat.get("ua")
+        if plug or ua is None or abs(ua) < self.MIN_UA:
+            return
+        was = self.votes
+        self.votes = max(-6, min(6, self.votes + (1 if ua < 0 else -1)))
+        if self.path and self.votes and (was > 0) != (self.votes > 0):
+            try:
+                with open(self.path, "w") as f:
+                    f.write("1" if self.votes > 0 else "-1")
+            except OSError:
+                pass
+
+    def charging_ma(self, bat, plug):
+        """Signed mA, + = into the battery; None when the gauge gives no current."""
+        ua = bat.get("ua")
+        if ua is None:
+            return None
+        if not plug:
+            return -abs(ua) / 1000.0
+        return (ua if self.votes >= 0 else -ua) / 1000.0
+
+    def discharging(self, bat, plug):
+        if not plug:
+            return True
+        ma = self.charging_ma(bat, plug)
+        if ma is None:
+            return (bat.get("status") or "").lower().startswith("discharg")
+        return ma < -self.MIN_UA / 1000.0
+
+
+def track_add(w, dt, susp, cap, flags, ma):
+    """One entry per stretch with the same level and state: [offset s, seconds, level %, flags, mean mA (+ = charging)]."""
+    trk = w["trk"]
+    if susp > dt / 2:
+        flags |= T_SLEEP
+    if trk and trk[-1][2] == cap and trk[-1][3] == flags:
+        e = trk[-1]
+        if ma is not None:
+            e[4] = ma if e[4] is None else (e[4] * e[1] + ma * dt) / (e[1] + dt)
+        e[1] += dt
+        return
+    off = trk[-1][0] + trk[-1][1] if trk else 0.0
+    trk.append([off, dt, cap, flags, ma])
 
 
 class Accountant:
@@ -873,6 +947,7 @@ class Accountant:
         self.labeler = Labeler()
         self.gpu = GpuClients()
         self.c = src.c
+        self.dir = Direction()
         self.cluster_of_cpu = {}
         self.policy_cluster = []
         clusters = prof.clusters
@@ -1078,15 +1153,33 @@ class Accountant:
         for k, v in act.items():
             add(w["comp_s"], k, v)
         for lab, (kind, ticks, m, gns, gm) in per.items():
-            e = w["apps"].setdefault(lab, [kind, 0.0, 0.0, 0.0])
+            e = w["apps"].setdefault(lab, [kind, 0.0, 0.0, 0.0, 0.0])
+            if not on_a and not on_b:
+                e[4] += ticks / HZ
             e[1] += ticks / HZ
             e[2] += gns / 1e9
             e[3] += (m + gm) / 3600.0
 
         # measured: fuel gauge
         ba, bb = a.get("bat") or {}, b.get("bat") or {}
-        # the gauge's own status decides: a phone on a weak USB host port can be plugged and discharging
-        disch = (bb.get("status") or "").lower().startswith("discharg")
+        # a phone on a weak USB port can be plugged and still discharging: the current decides, not the cable
+        self.dir.learn(ba, a.get("plug"))
+        self.dir.learn(bb, b.get("plug"))
+        disch = self.dir.discharging(bb, b.get("plug"))
+        ma_b = self.dir.charging_ma(bb, b.get("plug"))
+        charging = bool(b.get("plug")) and ma_b is not None and ma_b > self.dir.MIN_UA / 1000.0
+        if disch:
+            w["dis_s"] += dt
+        elif charging:
+            w["chg_s"] += dt
+            ma_a = self.dir.charging_ma(ba, a.get("plug"))
+            w["chg_mAh"] += max(0.0, ma_b if ma_a is None else (ma_a + ma_b) / 2) * dt / 3600.0
+        if bb.get("cap") is not None:
+            if "cap0" not in w:
+                w["cap0"] = ba.get("cap")
+            w["cap1"] = bb["cap"]
+            track_add(w, dt, susp, bb["cap"], (T_SCREEN if on_a else 0) | (T_PLUG if b.get("plug") else 0)
+                      | (T_CHARGE if charging else 0), ma_b)
         meas_mah = 0.0
         if disch:
             if ba.get("cc") is not None and bb.get("cc") is not None:
@@ -1135,20 +1228,19 @@ def compact(w, c):
     """Trim a window for storage: round, keep top apps and wakeups."""
     r = dict(w)
     r["t0"], r["t1"] = int(w["t0"]), int(w["t1"])
-    for k in ("awake_s", "susp_s", "plug_s", "self_cpu_s"):
+    for k in ("awake_s", "susp_s", "plug_s", "self_cpu_s", "dis_s", "chg_s", "chg_mAh"):
         r[k] = round(w[k], 2)
+    r["trk"] = [[int(e[0]), int(round(e[1])), e[2], e[3], None if e[4] is None else int(round(e[4]))] for e in w["trk"]]
     r["scr"] = {k: round(v, 3) if isinstance(v, float) else v for k, v in w["scr"].items()}
     r["meas"] = {k: (round(v, 3) if isinstance(v, float) else v) for k, v in w["meas"].items()}
     r["comp"] = {k: round(v, 4) for k, v in w["comp"].items() if v > 0}
     r["comp_s"] = {k: round(v, 1) for k, v in w["comp_s"].items() if v > 0}
     apps = sorted(w["apps"].items(), key=lambda kv: -kv[1][3])
     n = int(c["APPS_PER_ROLLUP"])
-    keep = {k: [v[0], round(v[1], 2), round(v[2], 3), round(v[3], 4)] for k, v in apps[:n]}
+    keep = {k: [v[0], round(v[1], 2), round(v[2], 3), round(v[3], 4), round(v[4], 1)] for k, v in apps[:n]}
     if len(apps) > n:
-        o = [0.0, 0.0, 0.0]
-        for _k, v in apps[n:]:
-            o = [o[0] + v[1], o[1] + v[2], o[2] + v[3]]
-        keep["(other)"] = ["other", round(o[0], 2), round(o[1], 3), round(o[2], 4)]
+        o = [sum(v[i] for _k, v in apps[n:]) for i in (1, 2, 3, 4)]
+        keep["(other)"] = ["other", round(o[0], 2), round(o[1], 3), round(o[2], 4), round(o[3], 1)]
     r["apps"] = keep
     wk = sorted(w["wake"].items(), key=lambda kv: (-kv[1][0], -kv[1][2]))
     r["wake"] = {k: v for k, v in wk[: int(c["WAKEUPS_PER_ROLLUP"])] if any(v)}
@@ -1163,6 +1255,7 @@ class Daemon:
         self.prof, self.prof_path, self.prof_how = load_profile(c)
         self.src = Sources(c)
         self.acc = Accountant(self.prof, self.src)
+        self.acc.dir = Direction(os.path.join(c["STATE_DIR"], "current-sign"))
         self.flush_req = False
         self.stop_req = False
         self.last_disk = 0.0
@@ -1223,6 +1316,7 @@ class Daemon:
         cpu0 = sum(os.times()[:2])
         last_roll = prev["mono"]
         last_plug = prev.get("plug")
+        last_dis = None
         if self.prof_path is None:
             print("omamobile-battery: no power profile found; energy estimates are 0", file=sys.stderr)
         n = 0
@@ -1247,7 +1341,12 @@ class Daemon:
                 last_plug = plug
             if (cur.get("bat") or {}).get("status") == "Full" and not any(e[0] == "full" for e in w["events"]):
                 w["events"].append(["full", int(cur["wall"]), 100])
-            roll = (cur["mono"] - last_roll >= float(self.c["ROLLUP_INTERVAL"]) or event or self.stop_req
+            # a rollup is all charging or all discharging, so what the charger paid for is never counted as battery use
+            dis = self.acc.dir.discharging(cur.get("bat") or {}, plug)
+            turned = last_dis is not None and dis != last_dis and cur["mono"] - last_roll >= 120
+            last_dis = dis
+            every = float(self.c["ROLLUP_INTERVAL_SCREEN_ON" if cur.get("screen") else "ROLLUP_INTERVAL"])
+            roll = (cur["mono"] - last_roll >= every or event or turned or self.stop_req
                     or (self.flush_req and time.monotonic() - self.last_disk >= float(self.c["SUSPEND_FLUSH_MIN_GAP"]))
                     or (self.flush_req and self.flush_force))
             if roll:
@@ -1304,8 +1403,14 @@ def load_rollups(c, since_ts=0):
     rows = []
     for p in paths:
         try:
+            if since_ts and os.stat(p).st_mtime < since_ts - 86400:
+                continue                 # rotated away before the range starts
             with open(p) as f:
                 for line in f:
+                    if since_ts:         # t1 is always near the start: skip old lines without parsing them
+                        i = line.find('"t1":', 0, 60)
+                        if i > 0 and line[i + 5:i + 15].isdigit() and int(line[i + 5:i + 15]) < since_ts:
+                            continue
                     try:
                         r = json.loads(line)
                     except ValueError:
@@ -1360,8 +1465,8 @@ def merge(rows):
         for k, v in r.get("comp_s", {}).items():
             add(tot["comp_s"], k, v)
         for k, v in r.get("apps", {}).items():
-            e = tot["apps"].setdefault(k, [v[0], 0.0, 0.0, 0.0])
-            for i in (1, 2, 3):
+            e = tot["apps"].setdefault(k, [v[0], 0.0, 0.0, 0.0, 0.0])
+            for i in range(1, min(len(v), len(e))):
                 e[i] += v[i]
         for k, v in r.get("wake", {}).items():
             e = tot["wake"].setdefault(k, [0, 0, 0, 0])
@@ -1381,11 +1486,19 @@ def battery_now(c):
     ua = rdi(b + "/current_now")
     st = rd(b + "/status")
     on, bright = screen_state(src)
+    plug = any(rd(d + "/online") == "1" for d in src.chargers)
+    way = Direction(os.path.join(c["STATE_DIR"], "current-sign"))
+    way.path = None                          # reading only: the daemon keeps the file
+    bat = {"ua": ua, "status": st}
+    way.learn(bat, plug)
+    flow = way.charging_ma(bat, plug)
     return {"capacity": rdi(b + "/capacity"), "status": st,
             "current_mA": None if ua is None else round(ua / 1000.0, 1),
             "voltage_V": None if rdi(b + "/voltage_now") is None else round(rdi(b + "/voltage_now") / 1e6, 3),
             "temp_C": None if rdi(b + "/temp") is None else rdi(b + "/temp") / 10.0,
-            "plugged": any(rd(d + "/online") == "1" for d in src.chargers),
+            "plugged": plug, "discharging": way.discharging(bat, plug),
+            "limit": rdi(b + "/charge_control_end_threshold"),
+            "flow_mA": None if flow is None else round(flow, 1),       # + = into the battery, whatever the driver says
             "screen_on": on, "brightness": round(bright, 3)}
 
 
@@ -1459,6 +1572,183 @@ def report(c, hours=None, since=None, top=10):
                       "running": bool(live and os.path.exists(P("/proc/%s" % live.get("pid"))))},
     }
     return out
+
+
+# ---------------------------------------------------------------- the battery page's data
+
+def on_battery(r):
+    """Share of a rollup's time the phone ran from its battery (0..1)."""
+    span = r.get("awake_s", 0) + r.get("susp_s", 0)
+    if span <= 0:
+        return 0.0
+    if "dis_s" in r:
+        return min(1.0, r["dis_s"] / span)
+    # rollups before 0.2.0: only the cable is known (their status could be inverted), and a level that fell
+    return 1.0 if r.get("plug_s", 0) < span / 2 or r.get("meas", {}).get("cap_drop", 0) > 1 else 0.0
+
+
+def levels(rows, now=None):
+    """[[time, level %, sure]]: from the track, or for older rollups worked out from the plug / unplug levels
+    and the drops between them (sure = 0 where that is an estimate)."""
+    pts = []
+    anchors = [(e[1], e[2]) for r in rows for e in r.get("events", []) if len(e) > 2 and e[2] is not None]
+    anchors += [(r["t0"], r["cap0"]) for r in rows if r.get("cap0") is not None]
+    if now is not None and rows:
+        anchors.append((rows[-1]["t1"], now))
+    anchors.sort()
+    lvl = None
+    for i, r in enumerate(rows):
+        if r.get("trk"):
+            if r.get("cap0") is not None:
+                pts.append([r["t0"], r["cap0"], 1])
+            for off, dur, cap, _fl, _ma in r["trk"]:
+                if cap is not None:
+                    pts.append([min(r["t1"], r["t0"] + off + dur), cap, 1])
+                    lvl = cap
+            continue
+        drop = r.get("meas", {}).get("cap_drop", 0)
+        # levels before the first anchor: walk back from it
+        nxt = next((a for a in anchors if a[0] >= r["t1"] - 1), None)
+        if lvl is None:
+            if nxt is None:
+                continue
+            before = sum(x.get("meas", {}).get("cap_drop", 0) for x in rows[i:] if x["t1"] <= nxt[0] + 1)
+            lvl = nxt[1] + before if on_battery(r) else nxt[1]
+            lvl = min(100, lvl)
+            pts.append([r["t0"], lvl, 0])
+        if on_battery(r):
+            lvl = max(0, lvl - drop)
+        elif nxt is not None and nxt[1] > lvl:       # charging: straight to the next known level
+            f = (r["t1"] - r["t0"]) / max(1.0, nxt[0] - r["t0"])
+            lvl = lvl + (nxt[1] - lvl) * min(1.0, f)
+        for e in r.get("events", []):
+            if len(e) > 2 and e[2] is not None:
+                lvl = e[2]
+        pts.append([r["t1"], round(lvl, 1), 0])
+    out = []
+    for p in pts:                                    # keep the corners only
+        if len(out) >= 2 and out[-1][1] == p[1] == out[-2][1] and out[-1][2] == p[2]:
+            out[-1] = p
+        elif not out or out[-1] != p:
+            out.append(p)
+    return out
+
+
+def bands(rows):
+    """Stretches of screen on, asleep and charging: {name: [[from, to, sure]]}."""
+    out = {"screen": [], "sleep": [], "charge": []}
+
+    def put(k, a, b, sure):
+        o = out[k]
+        if b <= a:
+            return
+        if o and a - o[-1][1] <= 5 and o[-1][2] == sure:
+            o[-1][1] = b
+        else:
+            o.append([a, b, sure])
+    for r in rows:
+        if r.get("trk"):
+            for off, dur, _cap, fl, _ma in r["trk"]:
+                a, b = r["t0"] + off, min(r["t1"], r["t0"] + off + dur)
+                for k, bit in (("screen", T_SCREEN), ("sleep", T_SLEEP), ("charge", T_CHARGE)):
+                    if fl & bit:
+                        put(k, a, b, 1)
+            continue
+        span = max(1.0, r["t1"] - r["t0"])
+        if r.get("scr", {}).get("on_s", 0) > span / 2:
+            put("screen", r["t0"], r["t1"], 0)
+        if r.get("susp_s", 0) > span / 2:
+            put("sleep", r["t0"], r["t1"], 0)
+        if not on_battery(r):
+            put("charge", r["t0"], r["t1"], 0)
+    return out
+
+
+def timeline(c, hours=24.0, bucket=0, before=0.0, top=40):
+    """What the battery page draws. `bucket` merges rollups into steps of that many seconds (0 = as recorded).
+    `before` adds that many hours in front with totals only, for a comparison."""
+    prof, _ppath, _how = load_profile(c)
+    end = clocks()[0]
+    start = end - hours * 3600
+    rows, live = load_rollups(c, start - before * 3600)
+    rows = [r for r in rows if r.get("t1", 0) > r.get("t0", 0) > 1.5e9 and r["t0"] <= end + 60]
+    now = battery_now(c)
+    lv = levels(rows, (now or {}).get("capacity") if live else None)
+    old = [r for r in rows if r["t1"] <= start]
+    rows = [r for r in rows if r["t1"] > start]
+    groups = []
+    for r in rows:
+        # never merge charging with discharging: their numbers mean different things
+        key = (int(r["t0"] // bucket) if bucket else r["t0"], on_battery(r) >= 0.5)
+        if groups and groups[-1][0] == key:
+            groups[-1][1].append(r)
+        else:
+            groups.append((key, [r]))
+    parts, apps, wakes = [], [], []
+    pi, ai, wi = {}, {}, {}
+
+    def idx(table, index, key, row):
+        if key not in index:
+            index[key] = len(table)
+            table.append(row)
+        return index[key]
+    # one list of apps for the whole range, the biggest first; the rest goes into "(other)"
+    tot = {}
+    for r in rows:
+        f = on_battery(r)
+        for k, v in r.get("apps", {}).items():
+            e = tot.setdefault(k, [v[0], 0.0])
+            e[1] += v[3] * f
+    keep = {k for k, _v in sorted(tot.items(), key=lambda kv: -kv[1][1])[:top]}
+    for k in sorted(keep, key=lambda k: -tot[k][1]):
+        idx(apps, ai, k, [k, tot[k][0]])
+    out = []
+    for _key, g in groups:
+        m = merge(g)
+        f = sum(on_battery(r) * (r.get("awake_s", 0) + r.get("susp_s", 0)) for r in g) / max(
+            1e-9, m["awake_s"] + m["susp_s"])
+        meas = m["meas"]["cc_mAh"] if m["meas"]["cc_mAh"] is not None else m["meas"]["int_mAh"]
+        if any("dis_s" not in r and r.get("plug_s", 0) > (r.get("awake_s", 0) + r.get("susp_s", 0)) / 2 for r in g):
+            meas = m["meas"]["cap_drop"] / 100.0 * (prof.capacity() or 0)
+        b = {"t0": g[0]["t0"], "t1": g[-1]["t1"], "bat": round(f, 2), "mAh": round(meas, 1), "drop": m["meas"]["cap_drop"],
+             "in": round(sum(r.get("chg_mAh", 0) for r in g), 1),
+             "on": round(m["scr"]["on_s"]), "awake": round(m["awake_s"]), "susp": round(m["susp_s"]),
+             "sok": m["susp"].get("success", 0), "sfail": m["susp"].get("fail", 0)}
+        if f > 0:
+            b["p"] = [[idx(parts, pi, k, k), round(v * f, 2), round(m["comp_s"].get(k, 0))]
+                      for k, v in m["comp"].items() if v * f >= 0.005]
+            rest, al = [0.0, 0.0, 0.0, 0.0], []
+            for k, v in m["apps"].items():
+                e = [v[3] * f, v[1], v[2], v[4]]
+                if k not in keep:
+                    rest = [x + y for x, y in zip(rest, e, strict=True)]
+                elif e[0] >= 0.005 or e[1] >= 1:
+                    al.append([ai[k], round(e[0], 2), round(e[1]), round(e[2]), round(e[3])])
+            if any(rest):
+                k = "(other)"
+                n = idx(apps, ai, k, [k, "other"])
+                hit = next((x for x in al if x[0] == n), None)
+                if hit:
+                    hit[1:] = [round(x + y, 2) for x, y in zip(hit[1:], rest, strict=True)]
+                else:
+                    al.append([n, round(rest[0], 2), round(rest[1]), round(rest[2]), round(rest[3])])
+            b["a"] = al
+        wl = [[idx(wakes, wi, k, k), v[0], v[1], v[2]] for k, v in m["wake"].items() if v[0] or v[2] >= 1000]
+        if wl:
+            b["w"] = wl
+        out.append(b)
+    prev = []
+    for r in old:
+        f = on_battery(r)
+        if f:
+            prev.append([r["t0"], r["t1"], round(r.get("meas", {}).get("int_mAh", 0), 1), r["meas"].get("cap_drop", 0),
+                         round(r.get("scr", {}).get("on_s", 0))])
+    evs = [[e[0], e[1], e[2]] for r in rows for e in r.get("events", []) if e[1] >= start]
+    return {"schema": TIMELINE_SCHEMA, "version": VERSION, "generated": int(end), "from": int(start), "to": int(end),
+            "capacity_mAh": prof.capacity(), "now": now,
+            "running": bool(live and os.path.exists(P("/proc/%s" % live.get("pid")))),
+            "level": [x for x in lv if x[0] >= start - 3600], "bands": bands(rows), "events": evs,
+            "parts": parts, "apps": apps, "wakes": wakes, "buckets": out, "before": prev}
 
 
 # ---------------------------------------------------------------- text output
@@ -1636,6 +1926,7 @@ def main(argv):
     if cmd == "profile":
         return cmd_profile(c, rest)
     hours, since, top, js = None, None, 10, False
+    bucket, before = 0, 0.0
     i = 0
     while i < len(rest):
         a = rest[i]
@@ -1647,6 +1938,12 @@ def main(argv):
             i += 2
         elif a == "-n" and i + 1 < len(rest):
             top = int(rest[i + 1])
+            i += 2
+        elif a == "--bucket" and i + 1 < len(rest):
+            bucket = max(0, int(rest[i + 1]))
+            i += 2
+        elif a == "--before" and i + 1 < len(rest):
+            before = max(0.0, float(rest[i + 1]))
             i += 2
         elif a == "--json":
             js = True
@@ -1670,6 +1967,9 @@ def main(argv):
         else:
             print_now(n)
         return 0 if n else 1
+    if cmd == "timeline":
+        print(json.dumps(timeline(c, hours or 24.0, bucket, before), separators=(",", ":")))
+        return 0
     if cmd == "sample":
         src = Sources(c)
         a = snapshot(src)
