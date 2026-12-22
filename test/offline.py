@@ -512,6 +512,13 @@ for key_, default_, lo_, hi_ in (("HISTORY_MAX_MB", 50, 50, 1000), ("HISTORY_PRU
            "", "x", "0", "-1", "-50", "5 MB", "1e9", "nan", "20.5", "\u0665\u0660", str(lo_ - 1), str(hi_ + 1))),
        "%s: %d to %d, anything else is %d and is logged" % (key_, lo_, hi_, default_))
 ok(omb.odd_settings(omb.DEFAULTS) == [], "nothing to log about the defaults")
+with open(hist_, "w") as f:
+    f.writelines('{"t0":%d,"p":"%s"}\n' % (1700000000 + i * 3600, "x" * 100000) for i in range(700))
+for most_, stays_ in (("500", True), ("5000", True), ("500MB", True), ("", True), ("50", False)):
+    was_ = os.path.getsize(hist_)
+    omb.prune(dict(cl, HISTORY_MAX_MB=most_))
+    ok((os.path.getsize(hist_) == was_) == stays_, "70 MB of history with the limit at '%s': %s" % (most_, "all stays" if stays_ else "the oldest goes"))
+os.unlink(hist_)
 CF = os.path.join(TMP, "conf")
 os.makedirs(CF)
 omb.CONF_PATH, omb.USER_CONF_PATH = os.path.join(CF, "b.conf"), os.path.join(CF, "b.settings.conf")

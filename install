@@ -21,6 +21,11 @@ install -Dm644 vendor/systemd/system/omamobile-battery-stats.service \
 install -d "$destination/usr/lib/systemd/system/multi-user.target.wants"
 ln -sfn ../omamobile-battery-stats.service \
   "$destination/usr/lib/systemd/system/multi-user.target.wants/omamobile-battery-stats.service"
+for unit in omamobile-battery-tune.service omamobile-battery-tune.timer; do
+  install -Dm644 "vendor/systemd/system/$unit" "$destination/usr/lib/systemd/system/$unit"
+done
+install -d "$destination/usr/lib/systemd/system/timers.target.wants"
+ln -sfn ../omamobile-battery-tune.timer "$destination/usr/lib/systemd/system/timers.target.wants/omamobile-battery-tune.timer"
 install -Dm755 vendor/systemd/system-sleep/omamobile-battery-stats \
   "$destination/usr/lib/systemd/system-sleep/omamobile-battery-stats"
 install -Dm644 etc/battery-stats.conf "$destination/etc/omamobile/battery-stats.conf"

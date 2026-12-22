@@ -40,6 +40,9 @@ omamobile-battery now                   reading right now
 omamobile-battery <any of the above> --json
 omamobile-battery timeline [-H 24] [--bucket 3600] [--before 24]   JSON for the battery page
 omamobile-battery status                daemon, profile, measured overhead
+omamobile-battery accuracy              what it said about time left and time to full, and what happened
+omamobile-battery tune --dry-run        what it would learn from the history now, with the error before and after
+sudo omamobile-battery tune [--reset]   learn now; --reset: the package's values again, learning starts anew
 omamobile-battery profile               profile in use and where it came from
 sudo omamobile-battery profile extract --device -o /etc/omamobile/battery-stats/profile.json
 ```
@@ -99,6 +102,20 @@ omamobile-battery profile extract --image-dir path/to/img --compatible vendor,bo
 omamobile-battery profile extract --apk framework-res.apk *Overlay*framework-res*.apk -o out.json
 ```
 
+## Learning (`tune`)
+
+`omamobile-battery-tune.timer` starts `tune --scheduled` every day; it works every two days, and only with a cable in or above
+30 %. It never wakes the phone, and has no network. It learns from the last 90 days:
+
+- `cap_in`, `taper`: what a charge takes, and the most the battery takes from 80, 85, 90, 95 and 98 % on (mA).
+- `cap_out`: what the battery gives, against the profile's capacity.
+- `usual`, `recent`: the usual drain (% an hour, sleep and screen together), and how much the last three hours count against it.
+
+A third of the charges and stretches on battery is never learned from, in no run: those are the test. New values must be at least 5 % less
+wrong there, on average and in at least half of the cases. One run moves a value by a fifth at most. If the package's own values
+do better, they come back. Too little data (six cases to learn from, three to test), a broken file or another battery gauge: the
+package's values. `tuning.json` has the values in use and the ones before, `tuning.jsonl` every run with its error before and after.
+
 ## Install (a phone running omamobile)
 
 ```sh
@@ -132,5 +149,7 @@ Older trackers (`battery-care.service` with `mobile-os-battery`, or `omamobile-s
 /var/lib/mobile-os/battery-stats/history.jsonl, days.jsonl  a year by the hour, and by the day
 /var/lib/mobile-os/battery-stats/charges.jsonl, charge-now.json  every charge, and the running one
 /var/lib/mobile-os/battery-stats/predictions.jsonl      what it said about time left and time to full
+/var/lib/mobile-os/battery-stats/tuning.json, tuning.jsonl  what it learned, and every run with its error
+/usr/lib/systemd/system/omamobile-battery-tune.{service,timer}  learning, every two days
 /run/omamobile-battery-stats/current.json               the live RAM window (0644)
 ```
