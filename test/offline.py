@@ -3,8 +3,10 @@
 Adreno devfreq, fuel gauge, backlight, Wi-Fi, modem, wakeup sources) driven through a scripted
 day, plus the power_profile.xml (AXML in an APK) and super (LP metadata) readers.
 Usage: python3 -I test/offline.py STAGED_ROOT"""
+import contextlib
 import importlib.machinery
 import importlib.util
+import io
 import json
 import os
 import struct
@@ -225,8 +227,9 @@ plan = {}
 # samples 1-40: screen on (20 min); 41: screen off; 45: 600 s suspend; 50: plug in; 52: unplug at 95%
 plan[40] = lambda: setattr(ph, "screen", False)
 plan[45] = lambda: ph.suspend(600)
-plan[50] = lambda: (setattr(ph, "plug", True), setattr(ph, "status", "Charging"))
-plan[52] = lambda: (setattr(ph, "plug", False), setattr(ph, "status", "Discharging"), setattr(ph, "cap", 95))
+plan[50] = lambda: (setattr(ph, "plug", True), setattr(ph, "status", "Discharging"), setattr(ph, "ua", -1500000))
+plan[52] = lambda: (setattr(ph, "plug", False), setattr(ph, "status", "Discharging"), setattr(ph, "cap", 95),
+                    setattr(ph, "ua", 400000))
 fake_t = {"slept": 0.0}
 
 
@@ -237,7 +240,7 @@ def fake_sleep(secs):
     if fake_t["slept"] >= interval - 1e-6:
         fake_t["slept"] = 0.0
         step["n"] += 1
-        if step["n"] % 4 == 0 and ph.status == "Discharging":
+        if step["n"] % 4 == 0 and not ph.plug:
             ph.cap -= 1
         if step["n"] == 20:
             ph.add(1400, "pacman", 500, "/system.slice/pacman-sync.service", ["pacman"])
@@ -293,6 +296,385 @@ ok(tot["scr"]["on_s"] > 0 and tot["scr"]["off_s"] >= 600, "screen on/off time sp
     tot["scr"]["on_s"], tot["scr"]["off_s"]))
 ok(all(len(json.dumps(r)) < 6000 for r in lines), "rollups compact (max %d bytes)" % max(len(json.dumps(r)) for r in lines))
 
+# ------------------------------------------------------------------ which way the current flows
+
+
+def way(ua, plug, status, seen=()):
+    """Direction after `seen` readings without a cable; then (discharging?, signed mA) for this one."""
+    dr = omb.Direction()
+    for x in seen:
+        dr.learn({"ua": x}, False)
+    return dr.discharging({"ua": ua, "status": status}, plug), dr.charging_ma({"ua": ua, "status": status}, plug)
+
+
+# kernels up to r17: the status is the wrong way round when the charger's own is unknown; from v0.5.7 it is right
+for kern, st_out, st_in in (("r17", "Charging", "Discharging"), ("r1901", "Discharging", "Charging")):
+    ok(way(-400000, False, st_out) == (True, -400.0), kern + ": off the cable = discharging, whatever the status says")
+    ok(way(1500000, True, st_in) == (False, 1500.0), kern + ": on the cable with current going in = charging")
+    ok(way(-134000, True, st_in) == (True, -134.0), kern + ": on a weak cable with current going out = discharging")
+ok(way(-1500000, True, "Unknown", seen=[400000] * 4) == (False, 1500.0), "a driver with the opposite sign is learned off the cable")
+ok(way(1500000, True, "Unknown", seen=[-400000] * 4 + [300000]) == (False, 1500.0), "one odd reading doesn't flip the sign")
+ok(way(None, True, "Discharging") == (True, None) and way(None, True, "Charging") == (False, None), "no current: the status is all there is")
+ok(open(os.path.join(STATE, "current-sign")).read() == "-1", "the learned sign is kept for the next start")
+ok(omb.Direction(os.path.join(STATE, "current-sign")).charging_ma({"ua": -1500000}, True) == 1500.0, "... and used")
+
+src = omb.Sources(c)
+ok(omb.charge_limit(src) == (None, False), "no charge limit on this phone")
+w("/usr/share/omamobile/charge-limit.conf", "supply=pm8150b-charger\n")
+w("/etc/omamobile/charge-limit", "80\n")
+ok(omb.charge_limit(src) == (80, True), "a saved charge limit")
+w("/sys/class/power_supply/pm8150b-charger/charge_control_end_threshold", "85\n")
+ok(omb.charge_limit(src) == (85, True), "the charger's own threshold wins")
+w("/sys/class/power_supply/pm8150b-charger/charge_control_end_threshold", "100\n")
+ok(omb.charge_limit(src) == (None, True), "100 is no limit")
+
+# the scripted day: its driver has the opposite sign and its status is wrong on the cable
+ok(tot["chg_s"] == 240 and tot["chg_mAh"] > 50, "charging measured from the current (%.0f s, %.0f mAh)" % (tot["chg_s"], tot["chg_mAh"]))
+ok(all(min(r["dis_s"], r["chg_s"]) <= 120 for r in lines), "a rollup ends when charging starts or stops, one sample late at most (%s)" % [
+    (r["dis_s"], r["chg_s"]) for r in lines])
+ok(abs(tot["dis_s"] + tot["chg_s"] - tot["awake_s"] - tot["susp_s"]) < 1, "every second is charging or discharging")
+for r in lines:
+    ends = [e[0] + e[1] for e in r["trk"]]
+    if abs(ends[-1] - r["awake_s"] - r["susp_s"]) > 3 or any(abs(a - b[0]) > 2 for a, b in zip(ends, r["trk"][1:], strict=False)):
+        ok(False, "the level track covers its rollup without holes: %s" % r["trk"])
+ok(True, "the level track covers each rollup without holes")
+ok(any(e[3] & omb.T_SLEEP for r in lines for e in r["trk"]) and any(e[3] & omb.T_SCREEN for r in lines for e in r["trk"]),
+   "the track knows sleep and screen")
+ok(lines[0]["cap0"] == 90 and lines[-1]["cap1"] == ph.cap, "levels at both ends of the record")
+ok(all(e[4] <= e[1] + 0.2 for r in lines for e in r["apps"].values()) and tot["apps"]["osk-guard"][4] > 0, "processor time with the screen off")
+
+# ------------------------------------------------------------------ flat battery, wrong clock
+
+SAFE = os.path.join(TMP, "flat")
+os.makedirs(SAFE)
+with open(os.path.join(SAFE, "rollups.jsonl"), "w") as f:
+    f.write(json.dumps(lines[0]) + "\n" + json.dumps(lines[1])[:200])
+c2 = dict(c, STATE_DIR=SAFE)
+d2 = omb.Daemon(c2)
+d2.write_rollup(omb.new_window(1.8e9))
+got, _ = omb.load_rollups(dict(c2, RUN_DIR=os.path.join(TMP, "norun")))
+ok(len(got) == 2, "half a line left by a flat battery costs only itself")
+ph.wall0 -= 40 * 365 * 86400            # the clock starts in the past
+c3 = dict(c, STATE_DIR=os.path.join(TMP, "clock"), RUN_DIR=os.path.join(TMP, "clockrun"))
+ph.flush()
+step["n"], fake_t["slept"] = 0, 0.0
+plan.clear()
+plan[3] = lambda: setattr(ph, "wall0", ph.wall0 + 40 * 365 * 86400)
+omb.Daemon(c3).run(max_samples=6, sleep=fake_sleep)
+r = [json.loads(x) for x in open(os.path.join(c3["STATE_DIR"], "rollups.jsonl"))]
+ok(all(abs((x["t1"] - x["t0"]) - x["awake_s"] - x["susp_s"]) < 3 for x in r) and r[0]["t0"] > 1.79e9, "a clock set late moves the window along (%s)" % [
+    (x["t0"], x["t1"]) for x in r])
+
+# ------------------------------------------------------------------ the battery page's data
+
+SYN = os.path.join(TMP, "syn")
+END = 1789659720
+lvl = subprocess.run([sys.executable, "-I", os.path.join(os.path.dirname(os.path.abspath(__file__)), "synth.py"), SYN, "--end", str(END)],
+                     capture_output=True, text=True, check=True, env=dict(os.environ, TZ="UTC")).stdout.strip()
+clock0 = omb.clocks
+omb.clocks = lambda: (END, 1000.0, 1000.0)
+ct = dict(c, STATE_DIR=SYN, RUN_DIR=os.path.join(TMP, "norun"))
+t = omb.timeline(ct, 24.0, 0, 24.0)
+raw = [r for r in omb.load_rollups(ct)[0] if r["t1"] > END - 86400]
+ok(t["schema"] == "omamobile-battery-timeline/1" and t["to"] - t["from"] == 86400, "timeline: a day")
+ok(sum(b["drop"] for b in t["buckets"]) == sum(r["meas"]["cap_drop"] for r in raw), "timeline: no drop lost or counted twice")
+known = sum(x[1] for b in t["buckets"] for x in b.get("p", []))
+ok(abs(known - sum(sum(r["comp"].values()) * omb.on_battery(r) for r in raw)) < 1, "timeline: the parts add up, without the time on the charger")
+split = sum(x[1] for b in t["buckets"] for x in b.get("a", []))
+cg = sum((r["comp"].get("cpu", 0) + r["comp"].get("gpu", 0)) * omb.on_battery(r) for r in raw)
+ok(abs(split - cg) < 0.03 * cg, "timeline: the apps add up to processor and graphics (%.0f, %.0f mAh)" % (split, cg))
+ok(t["level"][-1][1] == int(lvl) and all(0 <= x[1] <= 100 for x in t["level"]), "timeline: ends at the last level, %s%%" % lvl)
+ok(all(a[0] <= b[0] for a, b in zip(t["level"], t["level"][1:], strict=False)), "timeline: levels in order")
+ok(all(b <= a for band in t["bands"].values() for (_x, b, _s), (a, _y, _z) in zip(band, band[1:], strict=False)), "timeline: bands don't overlap")
+ok(t["before"] and all(x[1] <= t["from"] for x in t["before"]), "timeline: the day before, totals only")
+wk = omb.timeline(ct, 168.0, 3600)
+ok(len(wk["buckets"]) < 220 and len(json.dumps(wk)) < 300000, "timeline: a week in hours (%d steps, %d kB)" % (
+    len(wk["buckets"]), len(json.dumps(wk, separators=(",", ":"))) // 1000))
+# rollups from before 0.2.0 have no levels, and their status could be wrong
+legacy = os.path.join(TMP, "legacy")
+os.makedirs(legacy)
+with open(os.path.join(legacy, "rollups.jsonl"), "w") as f:
+    for i, (plug, drop, ev) in enumerate([(0, 3, []), (0, 5, []), (900, 0, [["plug", END - 5400, 70]]), (900, 1, []),
+                                          (0, 4, [["unplug", END - 3600, 90]])]):
+        f.write(json.dumps({"v": 1, "t0": END - 7200 + i * 900, "t1": END - 6300 + i * 900, "awake_s": 900.0, "susp_s": 0.0, "plug_s": plug,
+                            "scr": {"on_s": 0, "off_s": 900}, "meas": {"int_mAh": 30.0, "cc_mAh": None, "cap_drop": drop},
+                            "comp": {"cpu": 5.0}, "comp_s": {}, "apps": {"x": ["app", 1.0, 0.0, 5.0]}, "wake": {}, "susp": {}, "events": ev}) + "\n")
+t = omb.timeline(dict(ct, STATE_DIR=legacy), 24.0)
+ok([b["bat"] for b in t["buckets"]] == [1, 1, 0, 0, 1], "0.1 rollups: on the cable isn't battery use, even where they claim a drain")
+ok(t["level"][0][1] == 78 and any(p[1] == 70 for p in t["level"]) and not any(p[2] for p in t["level"]), "0.1 rollups: levels worked out from the plug events (%s)" % t["level"])
+empty = omb.timeline(dict(ct, STATE_DIR=os.path.join(TMP, "nothing")), 24.0)
+ok(empty["buckets"] == [] and empty["level"] == [], "timeline without any history")
+# ------------------------------------------------------------------ 30 days on disk
+
+LONG = os.path.join(TMP, "long")
+synth = [sys.executable, "-I", os.path.join(os.path.dirname(os.path.abspath(__file__)), "synth.py"), LONG, "--end", str(END), "--days", "45", "--net"]
+subprocess.run(synth, capture_output=True, check=True, env=dict(os.environ, TZ="UTC"))
+cl = dict(c, STATE_DIR=LONG, RUN_DIR=os.path.join(TMP, "norun"))
+month = lambda: [r for r in omb.load_rollups(cl, END - 30 * 86400)[0] if r["t0"] >= END - 30 * 86400 + 7200]  # noqa: E731
+total = lambda rows: (sum(r["meas"]["cap_drop"] for r in rows), round(sum(sum(r["comp"].values()) for r in rows)),  # noqa: E731
+                      round(sum(v[3] for r in rows for v in r["apps"].values())), round(sum(r["dis_s"] for r in rows) / 3600))
+full_size = os.path.getsize(os.path.join(LONG, "rollups.jsonl"))
+was = total(month())
+# as an older version left it: two rotated files beside the current one
+allrows = open(os.path.join(LONG, "rollups.jsonl")).readlines()
+third = len(allrows) // 3
+for name, part in ((".2", allrows[:third]), (".1", allrows[third:2 * third]), ("", allrows[2 * third:])):
+    with open(os.path.join(LONG, "rollups.jsonl" + name), "w") as f:
+        f.writelines(part)
+ok(omb.thin(cl), "the history is thinned out")
+now_ = total(month())
+ok(all(abs(a - b) <= max(3, 0.003 * a) for a, b in zip(was, now_, strict=True)), "30 days keep their totals (%s, %s)" % (was, now_))
+sizes = {f: os.path.getsize(os.path.join(LONG, f)) for f in sorted(os.listdir(LONG))}
+ok(set(sizes) == {"days.jsonl", "history.jsonl", "rollups.jsonl"} and sum(sizes.values()) < 6e6, "45 days take %.1f MB (45 days in detail: %.1f MB) %s" % (
+    sum(sizes.values()) / 1e6, full_size / 1e6, sizes))
+h = omb.read_rows(os.path.join(LONG, "history.jsonl"))
+det = omb.read_rows(os.path.join(LONG, "rollups.jsonl"))
+span = (h[-1]["t1"] - h[0]["t0"]) / 86400
+ok(h[-1]["t1"] <= det[0]["t0"] + 1 and 36 <= span <= 40, "after the first thinning the detail and %.1f days of history meet without overlap" % span)
+ok(not omb.thin(cl), "it doesn't run again until a day's worth is due")
+before_cut = total(month())
+real_unlink, omb.DETAIL_DAYS = omb.os.unlink, 6
+
+
+def full(*_a):
+    raise OSError(28, "No space left on device")
+
+
+omb.os.unlink = full                                # a cut after the history was written, before moving.json is gone
+try:
+    omb.thin(cl, force=True)
+    ok(False, "a cut in the middle")
+except OSError:
+    pass
+omb.os.unlink = real_unlink
+ok(all(abs(a - b) <= 3 for a, b in zip(total(month()), before_cut, strict=True)), "a power cut between the files counts nothing twice")
+ok(omb.thin(cl, force=True) and all(abs(a - b) <= 3 for a, b in zip(total(month()), before_cut, strict=True))
+   and not os.path.exists(os.path.join(LONG, "moving.json")), "... and the next run cleans up")
+real_replace = omb.os.replace
+hash_ = [open(os.path.join(LONG, f)).read() for f in sorted(os.listdir(LONG))]
+omb.os.replace, omb.DETAIL_DAYS = full, 5
+try:
+    omb.thin(cl, force=True)
+    ok(False, "a full disk is reported")
+except OSError:
+    pass
+omb.os.replace, omb.DETAIL_DAYS = real_replace, 7
+ok(hash_ == [open(os.path.join(LONG, f)).read() for f in sorted(os.listdir(LONG))], "a full disk while thinning leaves both files as they were, and no scrap")
+real_write = omb.os.write
+omb.os.write = lambda fd, data: real_write(fd, data[:20])
+try:
+    omb.Daemon(cl).write_rollup(omb.new_window(END))
+    ok(False, "a short write is reported")
+except OSError:
+    pass
+omb.os.write = real_write
+ok(open(os.path.join(LONG, "rollups.jsonl")).read() == hash_[2], "a full disk while appending leaves no half line")
+files = lambda: {f: open(os.path.join(LONG, f)).readlines() for f in sorted(os.listdir(LONG))}  # noqa: E731
+with open(os.path.join(LONG, "charges.jsonl"), "w") as f:
+    f.write(omb.dump({"v": 1, "t0": END - 40 * 86400, "t1": END - 40 * 86400 + 9, "pts": [[0, 1, 1, 1, 1]]}))
+was_ = files()
+real_setting, all_ = omb.setting, sum(len(x) for v in was_.values() for x in v)
+limits = lambda most, step: setattr(omb, "setting", lambda c, k: {"HISTORY_MAX_MB": most, "HISTORY_PRUNE_MB": step}[k] / 1e6)  # noqa: E731
+limits(all_ + 1, 500000)
+omb.prune(cl)
+ok(files() == was_, "one byte under the limit nothing is deleted")
+limits(all_, 500000)
+omb.prune(cl)
+left_ = files()
+lost_ = {f: was_[f][:len(was_[f]) - len(left_[f])] for f in was_}
+ok(all(was_[f] == lost_[f] + left_[f] for f in was_) and not lost_["rollups.jsonl"] and not lost_["charges.jsonl"]
+   and 500000 <= sum(len(x) for v in lost_.values() for x in v) < 510000, "at the limit the oldest part goes, and only that: hours and days, no charges")
+ok(max(json.loads(x)["t0"] for f in lost_ for x in lost_[f]) <= min(json.loads(x)["t0"] for f in ("days.jsonl", "history.jsonl") for x in left_[f]),
+   "... nothing older is left")
+now_ = sum(len(x) for v in left_.values() for x in v)
+limits(now_ - 250000, 100000)
+omb.prune(cl)
+ok(300000 <= now_ - sum(len(x) for v in files().values() for x in v) < 310000, "a lowered limit takes as many steps as it needs, no more")
+omb.setting = real_setting
+hist_ = os.path.join(LONG, "history.jsonl")
+before_ = open(hist_).read()
+os.chmod(hist_, 0)
+try:
+    omb.stored(hist_) if os.getuid() else (_ for _ in ()).throw(PermissionError)
+    ok(False, "a read error isn't an empty history")
+except OSError:
+    pass
+os.chmod(hist_, 0o644)
+ok(open(hist_).read() == before_, "a read error isn't an empty history")
+
+# ------------------------------------------------------------------ settings with a range
+
+val = lambda k, v: omb.setting({k: v}, k)  # noqa: E731
+for key_, default_, lo_, hi_ in (("HISTORY_MAX_MB", 50, 50, 1000), ("HISTORY_PRUNE_MB", 10, 5, 25), ("SAMPLE_INTERVAL", 30, 10, 300),
+                                 ("SAMPLE_INTERVAL_SCREEN_OFF", 120, 60, 900)):
+    ok(omb.setting({}, key_) == default_ and val(key_, str(lo_)) == lo_ and val(key_, str(hi_)) == hi_
+       and all(val(key_, x) == default_ and omb.odd_settings(dict(c, **{key_: x})) for x in (
+           "", "x", "0", "-1", "-50", "5 MB", "1e9", "nan", "20.5", "\u0665\u0660", str(lo_ - 1), str(hi_ + 1))),
+       "%s: %d to %d, anything else is %d and is logged" % (key_, lo_, hi_, default_))
+ok(omb.odd_settings(omb.DEFAULTS) == [], "nothing to log about the defaults")
+CF = os.path.join(TMP, "conf")
+os.makedirs(CF)
+omb.CONF_PATH, omb.USER_CONF_PATH = os.path.join(CF, "b.conf"), os.path.join(CF, "b.settings.conf")
+with open(omb.CONF_PATH, "w") as f:
+    f.write("SAMPLE_INTERVAL=60\nHISTORY_MAX_MB=200\n")
+
+
+def config(*a):
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        rc = omb.main(["config", *a])
+    return rc, out.getvalue() or err.getvalue()
+
+
+got_ = json.loads(config("get")[1])
+ok(got_["available"] and (got_["history_limit"], got_["history_remove"], got_["measure_screen_on"], got_["measure_screen_off"]) == (200, 10, 60, 120)
+   and got_["changed"] == [] and got_["range"]["history_limit"] == [50, 50, 1000], "config get: the values in use")
+d_ = omb.Daemon(dict(omb.conf(), STATE_DIR=os.path.join(TMP, "cs"), RUN_DIR=os.path.join(TMP, "cr")))
+d_.reload(first=True)
+ok(config("set", "history_limit", "500")[0] == 0 and json.loads(config("get")[1])["history_limit"] == 500
+   and json.loads(config("get")[1])["changed"] == ["history_limit"], "config set wins over the package's file")
+d_.reload()
+ok(omb.setting(d_.c, "HISTORY_MAX_MB") == 500 and d_.c["SAMPLE_INTERVAL"] == "60" and d_.c["STATE_DIR"].endswith("cs"), "the running recorder takes it over")
+ok(config("set", "history_remove", "5")[0] == 0 and config("set", "history_remove", "10")[0] == 0 and json.loads(config("get")[1])["changed"] == ["history_limit"],
+   "setting the default back removes the line")
+ok(config("set", "measure_screen_on", "30")[0] == 0 and json.loads(config("get")[1])["measure_screen_on"] == 30 and config("reset", "measure_screen_on")[0] == 0,
+   "... unless the package's file was edited to something else: then the default is stored, and counts")
+rc_, msg_ = config("set", "history_limit", "49")
+ok(rc_ == 2 and "from 50 to 1000" in msg_ and config("set", "nonsense", "9")[0] == 2 and json.loads(config("get")[1])["history_limit"] == 500,
+   "config set refuses what is out of range (%s)" % msg_.strip())
+with open(omb.USER_CONF_PATH, "a") as f:
+    f.write("HISTORY_PRUNE_MB=900\nSTATE_DIR=/elsewhere\n")
+ok(omb.setting(omb.conf(), "HISTORY_PRUNE_MB") == 10 and "elsewhere" not in omb.conf()["STATE_DIR"], "a hand edit gets no further than the range, or to other settings")
+ok(config("reset", "history_limit")[0] == 0 and config("reset", "history_remove")[0] == 0 and not os.path.exists(omb.USER_CONF_PATH)
+   and json.loads(config("get")[1])["history_limit"] == 200, "config reset: the package's value counts again")
+d_.reload()
+ok(omb.setting(d_.c, "HISTORY_MAX_MB") == 200, "... in the running recorder too")
+
+# ------------------------------------------------------------------ a year on disk, and every charge in it
+
+YEAR = os.path.join(TMP, "year")
+os.makedirs(YEAR)
+year_rows = []
+one_piece = [json.loads(x) for x in allrows]
+for k in range(8, -1, -1):                          # the 45 days nine times over
+    back = k * 45 * 86400
+    year_rows += [dict(r, t0=r["t0"] - back, t1=r["t1"] - back, events=[[e[0], e[1] - back, e[2]] for e in r["events"]])
+                  for r in one_piece if r["t0"] - back > END - 380 * 86400]
+with open(os.path.join(YEAR, "rollups.jsonl"), "w") as f:
+    f.writelines(omb.dump(r) for r in year_rows)
+cy = dict(c, STATE_DIR=YEAR, RUN_DIR=os.path.join(TMP, "norun"))
+inside = [r for r in year_rows if r["t0"] >= END - 300 * 86400 + 86400]
+cl_, cl_src = omb.ChargeLog(cy), omb.Sources(c)
+real_fsync = omb.os.fsync
+omb.os.fsync = lambda fd: None                      # 400 charges; the test disk has better things to do
+for r in year_rows:
+    for x in range(int(r["t0"]) + 120, int(r["t1"]) + 1, 120):
+        f = (x - r["t0"]) / max(1, r["t1"] - r["t0"])
+        ma = r["chg_mAh"] * 3600 / (r["t1"] - r["t0"]) if r["plug_s"] else -200.0
+        cl_.sample(x, bool(r["plug_s"]), {"cap": round(r["cap0"] + (r["cap1"] - r["cap0"]) * f), "uv": 3900000 + x % 7000,
+                                          "temp": 280 + x % 40}, ma, cl_src)
+omb.os.fsync = real_fsync
+raw_total = total(inside)
+ok(omb.thin(cy), "a year is thinned out")
+sizes = {f: os.path.getsize(os.path.join(YEAR, f)) for f in sorted(os.listdir(YEAR))}
+charges = omb.load_charges(cy)
+print("# a made-up year on disk: %s, %d charges" % (", ".join("%s %.2f MB" % (k, v / 1e6) for k, v in sizes.items()), len(charges)))
+ok(sum(sizes.values()) < omb.setting(c, "HISTORY_MAX_MB") * 1e6 / 2, "a year fits twice into what is kept")
+span = (omb.read_rows(os.path.join(YEAR, "history.jsonl"))[-1]["t1"] - omb.read_rows(os.path.join(YEAR, "history.jsonl"))[0]["t0"]) / 86400
+ok(356 <= span <= 373, "a year of hours is kept (%.0f days beside the 7 in detail)" % span)
+for by_day in (False, True):
+    got = total([r for r in omb.load_rollups(cy, END - 300 * 86400, by_day=by_day)[0] if r["t0"] >= END - 300 * 86400 + 86400 - END % 86400])
+    ok(all(abs(a - b) <= max(3, 0.01 * a) for a, b in zip(raw_total, got, strict=True)), "300 days keep their totals, read by %s (%s, %s)" % ("day" if by_day else "hour", raw_total, got))
+t0_ = omb.time.perf_counter()
+yr = omb.timeline(cy, 8760.0, 86400)
+t1_ = omb.time.perf_counter()
+mo = omb.timeline(cy, 720.0, 14400)
+t2_ = omb.time.perf_counter()
+print("# timeline: a year %.2f s, %d kB; 30 days %.2f s, %d kB" % (t1_ - t0_, len(omb.dump(yr)) / 1000, t2_ - t1_, len(omb.dump(mo)) / 1000))
+late = END - 20 * 86400
+ok(omb.read_rows(os.path.join(YEAR, "history.jsonl"), late, ordered=True) == [r for r in omb.read_rows(os.path.join(YEAR, "history.jsonl")) if r["t1"] >= late],
+   "the last weeks are found in a year without reading all of it")
+ok(len(omb.dump(yr)) < 950000 and yr["level"][0][0] < END - 355 * 86400 and yr["level"][-1][0] > END - 7200, "timeline: a year, from end to end")
+ok(all(a[0] <= b[0] for a, b in zip(yr["level"], yr["level"][1:], strict=False)), "timeline: a year's levels in order")
+ok(len(charges) > 380 and all(x["pts"][0][1] == x["cap0"] and x["pts"] == sorted(x["pts"]) and x["cap1"] >= x["cap0"] for x in charges), "every charge has its curve")
+deep = max(charges, key=lambda x: x["cap1"] - x["cap0"])
+steps_ = list(zip(deep["pts"], deep["pts"][1:], strict=False))
+ok(len(deep["pts"]) <= 600 and max(b[1] - a[1] for a, b in steps_) <= 3 and max(b[0] - a[0] for a, b in steps_) <= 1020,
+   "a charge from %d to %d%% has %d points, no jump over 3 %% and no gap over 17 min" % (deep["cap0"], deep["cap1"], len(deep["pts"])))
+mah = (deep["cap1"] - deep["cap0"]) * 38.0
+ok(abs(deep["mAh"] - mah) < 0.1 * mah, "... and its charge: %.0f mAh for %.0f" % (deep["mAh"], mah))
+
+# a charge over a restart, a flat battery, and one that ended unseen
+CH = os.path.join(TMP, "charge")
+os.makedirs(CH)
+cc_ = dict(c, STATE_DIR=CH)
+src_ = omb.Sources(c)
+bat_ = lambda cap: {"cap": cap, "uv": 4000000, "temp": 300}  # noqa: E731
+g_ = omb.ChargeLog(cc_)
+for i in range(20):
+    g_.sample(END + i * 60, True, bat_(20 + i), 1500.0, src_)
+g_.save()
+g_ = omb.ChargeLog(cc_)
+g_.sample(END + 25 * 60, True, bat_(45), 1500.0, src_)
+ok(g_.rec["t0"] == END and not os.path.exists(os.path.join(CH, "charges.jsonl")), "a restart in the middle of a charge goes on with it")
+ok(omb.load_charges(cc_)[-1]["running"] == 1, "the running charge is shown")
+g_.save()
+g_ = omb.ChargeLog(cc_)
+g_.sample(END + 20000, False, bat_(80), -200.0, src_)
+one = omb.load_charges(cc_)
+ok(len(one) == 1 and one[0]["cut"] == 1 and one[0]["cap1"] == 45 and g_.rec is None, "a charge that ended while the recorder was off is kept, marked")
+g_.sample(END + 21000, True, bat_(50), 900.0, src_)
+g_.sample(END + 21060, True, bat_(50), 900.0, src_)
+g_.sample(END + 21090, False, bat_(50), -200.0, src_)
+ok(len(omb.load_charges(cc_)) == 1, "a cable in for a minute is no charge")
+w("/proc/device-tree/compatible", "oneplus,hotdogb\0qcom,sm8150\0")
+g_.sample(END + 22000, True, dict(bat_(50), temp=240), 900.0, src_)
+ok(g_.rec["pts"][0][4] is None and omb.temp_stuck(240) and not omb.temp_stuck(251), "the 7T's 24.0 degrees are not kept as a temperature")
+os.unlink(FAKE + "/proc/device-tree/compatible")
+with open(os.path.join(CH, "charge-now.json"), "w") as f:
+    f.write('{"v":1,"t0":17')
+ok(omb.ChargeLog(cc_).rec is None, "half a file from a power cut is no charge")
+
+# ------------------------------------------------------------------ estimates, and how good they were
+
+row_ = lambda t, bat, pct, put=0.0: (t, t + 600, bat, pct, put)  # noqa: E731
+e_ = omb.estimate([row_(END - 7200 + i * 600, True, 2.0) for i in range(12)], END, 60, False, -300.0, 3800)
+ok(e_["k"] == "left" and abs(e_["s"] - 5 * 3600) < 5, "12 % an hour at 60 %: 5 h left")
+ok(omb.estimate([row_(END - 600, True, 2.0)], END, 60, False, -300.0, 3800) is None, "ten minutes on battery are too little to tell")
+e_ = omb.estimate([], END, 40, True, 1900.0, 3800, 80)
+ok(e_ == {"k": "full", "s": 2880, "goal": 80, "mA": 1900}, "40 to a limit of 80 % at 1900 mA: 48 min")
+ok(omb.estimate([], END, 40, True, -50.0, 3800) is None and omb.estimate([], END, 80, True, 500.0, 3800, 80) is None, "no time to full while it drains or is at the limit")
+AC = os.path.join(TMP, "acc")
+os.makedirs(AC)
+ca = dict(c, STATE_DIR=AC, RUN_DIR=os.path.join(TMP, "norun"))
+with open(os.path.join(AC, "charges.jsonl"), "w") as f:
+    f.write(omb.dump({"t0": END - 20000, "t1": END - 12000, "cap0": 20, "cap1": 100, "mAh": 1, "pts": [[i * 100, 20 + i, 1, 1, None] for i in range(81)]}))
+with open(os.path.join(AC, "rollups.jsonl"), "w") as f:
+    for i in range(10):
+        f.write(omb.dump({"t0": END - 11000 + i * 900, "t1": END - 10100 + i * 900, "awake_s": 900, "susp_s": 0, "dis_s": 900, "cap0": 100 - 2 * i, "cap1": 98 - 2 * i,
+                          "meas": {"int_mAh": 76, "cap_drop": 2}, "events": []}))
+with open(os.path.join(AC, "predictions.jsonl"), "w") as f:
+    f.write(omb.dump({"t0": END - 20000, "t1": END - 20000, "cap": 20, "k": "full", "s": 8800, "goal": 100, "mA": 1}))
+    f.write(omb.dump({"t0": END - 11000, "t1": END - 11000, "cap": 100, "k": "left", "s": 36000, "rate": 1}))
+    f.write(omb.dump({"t0": END - 3000, "t1": END - 3000, "cap": 84, "k": "left", "s": 36000, "rate": 1}))
+a_ = omb.accuracy(ca)
+ok([(x["k"], x["real"], x["err"]) for x in a_["compared"]] == [("full", 8000, 0.1), ("left", 45000, -0.2)], "accuracy: 10 %% too long to full, 20 %% too short on battery, the short stretch isn't judged (%s)" % a_["compared"])
+os.unlink(FAKE + "/sys/class/power_supply/pm8150b-charger/charge_control_end_threshold")
+w("/usr/share/omamobile/charge-limit.conf", "command=/usr/bin/x\n")
+w("/etc/omamobile/charge-limit", "80\n")
+w("/run/omamobile-charge-limit/state.json", '{"state": "holding", "note": "x"}')
+n_ = omb.battery_now(c)
+ok((n_["limit"], n_["can_limit"], n_["held"]) == (80, True, True), "the charge limit and that it is being held")
+w("/etc/omamobile/charge-once", "")
+ok(omb.battery_now(c)["limit"] is None, "to 100 % this once: no limit")
+for f in ("/usr/share/omamobile/charge-limit.conf", "/etc/omamobile/charge-limit", "/run/omamobile-charge-limit/state.json", "/etc/omamobile/charge-once"):
+    os.unlink(FAKE + f)
+
+mo = omb.timeline(cl, 720.0, 14400)
+ok(len(json.dumps(mo, separators=(",", ":"))) < 400000 and mo["buckets"], "timeline: 30 days")
+
+omb.clocks = clock0
+
 # ------------------------------------------------------------------ CLI against the fake root
 
 
@@ -316,7 +698,7 @@ ok(j["drain"]["unaccounted_mAh"] is not None, "unaccounted = measured - estimate
 ok(abs(sum(c_["pct"] for c_ in j["components"]) - 100) < 2 or j["drain"]["measured_mAh"] > j["drain"]["estimated_mAh"],
    "component percentages are of max(measured, estimated)")
 for sub in (["summary"], ["summary", "--since", "boot"], ["apps"], ["components"], ["wakeups"], ["sessions"], ["procs", "-H", "6"],
-            ["now"], ["now", "--json"], ["status"], ["profile"], ["profile", "show"], ["sample"]):
+            ["now"], ["now", "--json"], ["timeline"], ["timeline", "-H", "168", "--bucket", "3600", "--before", "168", "--json"], ["status"], ["charges"], ["charges", "--json"], ["accuracy"], ["accuracy", "--json"], ["profile"], ["profile", "show"], ["sample"]):
     rc, out, err = cli(*sub)
     ok(rc == 0 and out.strip(), "CLI %s (%s)" % (" ".join(sub), (out.strip().splitlines() or [""])[0][:90]))
 rc, out, _ = cli("summary", "-H", "48")

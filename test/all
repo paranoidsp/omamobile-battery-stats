@@ -12,9 +12,9 @@ tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 bash -n install || fail "install parses"
 bash -n test/all || fail "test/all parses"
 sh -n vendor/systemd/system-sleep/omamobile-battery-stats || fail "sleep hook parses"
-python3 -c 'import ast,sys; [ast.parse(open(f).read(), f) for f in sys.argv[1:]]' bin/omamobile-battery test/offline.py test/measure \
+python3 -c 'import ast,sys; [ast.parse(open(f).read(), f) for f in sys.argv[1:]]' bin/omamobile-battery test/offline.py test/data-loss.py test/synth.py test/settings.py test/measure \
   || fail "python parses"
-for f in bin/omamobile-battery install test/all test/offline.py test/measure etc/battery-stats.conf PKGBUILD \
+for f in bin/omamobile-battery install test/all test/offline.py test/data-loss.py test/synth.py test/settings.py test/measure etc/battery-stats.conf PKGBUILD \
          vendor/systemd/system/*.service vendor/systemd/system-sleep/omamobile-battery-stats omamobile-battery-stats.install; do
   grep -c 'SPDX-License-Identifier: MIT' "$f" >/dev/null || fail "$f has no SPDX header"
 done
@@ -28,7 +28,7 @@ if command -v shellcheck >/dev/null; then
   pass "shellcheck"
 fi
 if command -v ruff >/dev/null; then
-  ruff check --quiet --isolated --line-length 140 --select E,F,W,B bin/omamobile-battery test/offline.py test/measure || fail "ruff"
+  ruff check --quiet --isolated --line-length 140 --select E,F,W,B --per-file-ignores 'test/*:E501' bin/omamobile-battery test/offline.py test/data-loss.py test/synth.py test/settings.py test/measure || fail "ruff"
   pass "ruff"
 fi
 
@@ -59,6 +59,12 @@ fi
 # the daemon never touches block devices or modem storage; only 'profile extract' reads (never writes) partitions
 grep -n -E 'modemst|fsg|persist|rmtfs' bin/omamobile-battery && fail "no modem storage"
 grep -n -E "open\([^)]*(by-partlabel|super)[^)]*['\"](w|a|r\+)" bin/omamobile-battery && fail "partitions opened for writing"
+[[ $(cat version) == $(sed -n 's/^VERSION = "\(.*\)"$/\1/p' bin/omamobile-battery) ]] || fail "version file and VERSION differ"
 pass "no modem storage, partitions read-only"
 
+out=$(python3 -I test/data-loss.py "$r/usr/bin/omamobile-battery") || fail "wrong clock, full disk, power cut: $out"
+pass "wrong clock, full disk, power cut: ${out##*$'\n'}"
+out=$(python3 test/settings.py) || fail "rows in Settings: $(grep '^not ok' <<<"$out")"
+[[ -f $r/usr/share/omamobile/settings.d/50-battery-history.toml && -f $r/usr/share/omamobile/settings-root.d/50-battery-history.conf ]] || fail "rows in Settings are installed"
+pass "rows in Settings: same defaults and ranges in the app, the root action and the recorder"
 python3 -I test/offline.py "$r"
