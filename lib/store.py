@@ -14,6 +14,7 @@ Errors are sqlite3.Error; a failed write leaves the file as it was.
 """
 import json
 import os
+import secrets
 import sqlite3
 
 VERSION = 1
@@ -58,9 +59,11 @@ NET = ("net.wifi_in", "net.wifi_out", "net.mobile_in", "net.mobile_out", "net.ot
 CPUWAKE = ("cpuwake.times", "cpuwake.screen_off")
 WAKE = ("wake.wakeups", "wake.activations", "wake.active_ms", "wake.prevent_ms")
 SEEN = ("seen.net", "seen.cpuwake")
+MEMORY = ("mem.app", "mem.app_max")                            # lib/modules.py; in a rollup it stands in "more"
 ROWS = {"apps": APP, "net": NET, "cpuwake": CPUWAKE}
 # in hours and days: how many rows stay, which of the numbers say what is large, and whether the rest becomes (other)
-LARGEST = ((APP, (2,), 15, True), (NET, range(6), 11, True), (CPUWAKE, (0,), 11, True), (WAKE, (0, 2), 10, False))
+LARGEST = ((APP, (2,), 15, True), (NET, range(6), 11, True), (CPUWAKE, (0,), 11, True), (WAKE, (0, 2), 10, False),
+           (MEMORY, (0,), 15, False))
 
 
 def connect(path):
@@ -70,6 +73,7 @@ def connect(path):
         new = not db.execute("SELECT count(*) FROM sqlite_schema").fetchone()[0]
         if new:
             db.execute("PRAGMA auto_vacuum=INCREMENTAL")
+            db.execute("PRAGMA application_id=%d" % (secrets.randbits(31) | 1))      # tells a history from one begun anew
         # WAL: readers never wait for the writer. FULL: a span is safe once written, the battery can run flat at any time.
         db.execute("PRAGMA journal_mode=WAL")
         db.execute("PRAGMA synchronous=FULL")
@@ -156,6 +160,13 @@ class Store:
             for name, unit in zip(names, units, strict=True):
                 self.declare(module, name, unit)
 
+    def add_metrics(self, metrics):
+        """More of them, [(module, name, unit, agg, keep), ...]; their values come in a rollup's "more"."""
+        def put():
+            for m in metrics:
+                self.declare(*m)
+        self.write(put)
+
     def label(self, kind="", name=""):
         k = (kind, name)
         if k not in self.labels:
@@ -169,7 +180,7 @@ class Store:
 
     # ---- what the daemon writes
     def rollup(self, r):
-        """One rollup, the dict that goes into rollups.jsonl."""
+        """One rollup, the dict that goes into rollups.jsonl; r["more"], if there is one: [[metric, kind, label, number], ...]."""
         return self.write(self._rollup, r)
 
     def _rollup(self, r, step=0):
@@ -187,6 +198,7 @@ class Store:
         for metrics, kind, name, numbers in rows:                # the first number always: it says that the row is there
             v.update({(m, kind, name): x for i, (m, x) in enumerate(zip(metrics, numbers, strict=False)) if x or not i})
         v.update({("suspend." + k, "", ""): x for k, x in r.get("susp", {}).items()})
+        v.update({(m, kind, name): x for m, kind, name, x in r.get("more", ())})
         t0, t1 = int(r["t0"]), int(r["t1"])
         grp = int(r.get("chg_s", r.get("plug_s", 0)) > (t1 - t0) / 2)
         sid = self.db.execute("INSERT INTO span(step,t0,t1,awake_s,asleep_s,grp,n,boot) VALUES(?,?,?,?,?,?,?,?)",
@@ -280,7 +292,8 @@ class Store:
                       FROM value v JOIN span s ON s.id=v.span JOIN metric m ON m.id=v.metric WHERE v.span IN (%s) AND m.%s<>0)
                 GROUP BY metric, label""" % (ids, COL[dst]), (new,))
             for args in LARGEST:
-                self._largest(new, *args)
+                if args[0][0] in self.metrics:
+                    self._largest(new, *args)
             self._roll_track(new, t0, ids, dst)
             self.db.execute("UPDATE span SET up=? WHERE id IN (%s)" % ids, (new,))
 
@@ -343,14 +356,17 @@ class Store:
 
 
 # ---------------------------------------------------------------- reading
-def rollups(db, since=0, until=1 << 40, by_day=False):
-    """The spans as rollups, oldest first: the detail where it is still there and hours before that; by_day: days instead of hours."""
+def rollups(db, since=0, until=1 << 40, by_day=False, ids=None):
+    """The spans as rollups, oldest first: the detail where it is still there and hours before that; by_day: days instead of hours.
+    ids: just these spans."""
     names = dict(db.execute("SELECT id, name FROM metric"))
     labels = {i: (k, n) for i, k, n in db.execute("SELECT id, kind, name FROM label")}
     place = {m: (field, i, len(ms)) for field, ms in {**ROWS, "wake": WAKE}.items() for i, m in enumerate(ms)}
     out = []
     # each stretch of time once: the shortest step there is, or with by_day the longest
     once = "s.up IS NULL" if by_day else "NOT EXISTS (SELECT 1 FROM span c WHERE c.up=s.id)"
+    if ids is not None:
+        once = "s.id IN (%s)" % ",".join(str(int(i)) for i in ids)
     spans = db.execute("SELECT s.id,t0,t1,awake_s,asleep_s,n,boot.boot,grp FROM span s LEFT JOIN boot ON boot.id=s.boot "
                        "WHERE t1>=? AND t0<=? AND %s ORDER BY t0, s.id" % once, (since, until)).fetchall()
     for sid, t0, t1, awake, asleep, n, boot, grp in spans:
@@ -376,6 +392,8 @@ def rollups(db, since=0, until=1 << 40, by_day=False):
                 r["cap0" if b == "level_first" else "cap1"] = v
             elif a == "battery":
                 r[b] = v
+            else:
+                r.setdefault("more", []).append([m, kind, name, v])
         if seen:                                                # without it: from before use per app was counted
             r["seen"] = [seen.get(m, 0) for m in SEEN]
             r.setdefault("net", {})
