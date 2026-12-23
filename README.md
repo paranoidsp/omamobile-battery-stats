@@ -39,7 +39,7 @@ It is device-agnostic. Per-device power profiles live in `share/profiles/<dt-com
 - What stays inside the phone (`lo`) doesn't count.
 - Data through a VPN shows twice on purpose: as "other" for the app, and as Wi-Fi or mobile for the VPN's own service (`tailscaled`), which is what really left the phone. Only the latter uses the radio's power.
 - Android apps (Waydroid) have a network of their own; they count for the way out the phone uses at that moment, as `Android app <uid>`. Forwarded packets that belong to no process aren't counted.
-- What lived and ended between two samples is `(ended)`. A row keeps the 20 largest (15 in rows older than 7 days), the rest is `(other)`.
+- What lived and ended between two samples is `(ended)`. A row keeps the 20 largest (11 in rows older than 7 days), the rest is `(other)`.
 - A core that wakes to handle an interrupt and goes back to sleep without running a task isn't in the count, and a wake-up is not an exit from suspend: for those see the wakelocks below it.
 
 **Switching it off.** Settings > Power & Battery > "Data use per app" and "Wake-ups per app", or `sudo omamobile-battery config set network_per_app off` (`wakeups_per_app`). The recorder then takes its programs out of the kernel within one sample. They are also gone whenever it isn't running, however it ended.
@@ -101,7 +101,9 @@ What the Battery tab of the system monitor draws. `-H` is the range, `--bucket` 
   "parts": [id], "apps": [[id, kind]], "wakes": [name], "users": [[id, kind]],      with --use
   "buckets": [ { "t0", "t1", "bat" (share of time on battery), "mAh", "drop", "in" (mAh charged), "on", "awake", "susp", "sok", "sfail",
                  "p": [[part, mAh, s]], "a": [[app, mAh, cpu s, gpu s, cpu s with the screen off]], "w": [[wake, wakeups, activations, ms]],
-                 "n": [[user, kB Wi-Fi, kB mobile, kB other]], "c": [[user, wake-ups, with the screen off]] } ],      with --use
+                 "n": [[user, kB Wi-Fi, kB mobile, kB other]], "c": [[user, wake-ups, with the screen off]],
+                 "seen": [s with network counted, s with wake-ups counted] } ],      with --use: no seconds means not measured, not none
+  "per_app": [network, wake-ups],         "on", "off", or why it can't; "" = the recorder isn't running
   "before": [[t0, t1, mAh, drop, screen on s]], "events": [[event, time, %]] }
 ```
 

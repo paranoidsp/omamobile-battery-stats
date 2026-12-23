@@ -389,7 +389,7 @@ pa_.interval(w_, IDS_, Labels_, True, {"wifi": 0, "cell": 0})
 ok(not w_["net"], "what was sent before the recorder started isn't its business")
 Net_.now = {(10, 3, 0): 1005000, (10, 3, 1): 500000, (11, 4, 0): 3000000, (11, 5, 1): 7000, (12, 3, 0): 2000000, (99, 3, 1): 9000}
 Wake_.now = {(10,): 40, (11,): 7}
-pa_.interval(w_, IDS_, Labels_, False, {"wifi": 3600, "cell": 7200})
+pa_.interval(w_, IDS_, Labels_, False, {"wifi": 3600, "cell": 7200}, 30.0)
 n_ = w_["net"]
 ok(n_["sync"][1:] == [1000000, 500000, 0, 0, 0, 0] and n_["web:example.org"][1:] == [0, 0, 3000000, 0, 0, 7000], "bytes go to their app and interface: %s" % n_)
 ok(n_["(ended)"][2] == 9000 and sum(sum(v[1:]) for v in n_.values()) == 6516000, "nothing is lost, not even from what lived shorter than a reading")
@@ -408,6 +408,7 @@ ok(n_["web:example.org"][3] == 3000500 and (11, 4, 0) in Net_.now, "an app that 
 pa_.interval(w_, IDS_, Labels_, True, {})
 ok((11, 4, 0) not in Net_.now and 11 not in pa_.names, "... and is then removed from the kernel's table")
 r_ = omb.compact(w_, c)
+ok(r_["seen"] == [30, 30] and omb.merge([r_, r_, lines[0]])["seen"] == [60, 60] and lines[0]["seen"] == [0, 0], "how long it was counted is stored: none isn't zero")
 ok(r_["net"]["sync"] == ["system-service", 1000, 500, 0, 0, 0, 0] and omb.merge([r_, r_])["net"]["sync"][1] == 2000000, "stored as kB, added up as bytes")
 many_ = {"a%d" % i: ["app", i * 1000, 0, 0, 0, 0, 0] for i in range(60)}
 t_ = omb.compact(dict(w_, net=many_), c)["net"]
@@ -726,7 +727,8 @@ mo = omb.timeline(cy, 720.0, 14400)
 t2_ = omb.time.perf_counter()
 us_ = omb.timeline(cy, 720.0, 14400, use=True)
 ok(sum(x[1] + x[2] for b in us_["buckets"] for x in b.get("n", [])) > 1000 and all(x[0] < len(us_["users"]) for b in us_["buckets"] for x in b.get("n", []) + b.get("c", []))
-   and not any("n" in b or "c" in b for b in mo["buckets"]), "timeline --use has network use and wake-ups per app; without it nothing is added")
+   and all(0 < b["seen"][0] <= b["t1"] - b["t0"] for b in us_["buckets"] if "n" in b) and us_["per_app"] == ["", ""]
+   and not any("n" in b or "c" in b or "seen" in b for b in mo["buckets"]), "timeline --use has network use and wake-ups per app; without it nothing is added")
 cli_ = subprocess.run([sys.executable, "-I", BIN, "timeline", "-H", "24", "--use"], capture_output=True, text=True, env=dict(os.environ, OMB_STATE_DIR=YEAR))
 ok(cli_.returncode == 0 and "users" in json.loads(cli_.stdout), "timeline --use on the command line")
 print("# timeline: a year %.2f s, %d kB; 30 days %.2f s, %d kB" % (t1_ - t0_, len(omb.dump(yr)) / 1000, t2_ - t1_, len(omb.dump(mo)) / 1000))
