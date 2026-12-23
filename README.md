@@ -18,6 +18,8 @@ It is device-agnostic. Per-device power profiles live in `share/profiles/<dt-com
 | Wi-Fi, mobile network | `/sys/class/net/<if>/statistics` (`wlan*`; `rmnet_data*`, `qmapmux*`, `wwan*`, `rmnet_ipa*`), operstate, modem remoteproc state | `wifi.on` / `radio.on` (middle signal bin) while up, plus `*.active` x (tail + bytes / throughput) after traffic |
 | Bluetooth, GPS, audio, flashlight | rfkill + `hci*`; a `geoclue`/`gpsd` process running; `/proc/asound/*/pcm*p/sub*/status` RUNNING; `leds/*flash*|*torch*` brightness | `bluetooth.on`, `gps.on`, `dsp.audio`, `camera.flashlight` x on-time |
 | Awake / suspended | `CLOCK_BOOTTIME` - `CLOCK_MONOTONIC` = time suspended | awake x `cpu.awake` (legacy) / `cpu.idle`; suspended x `cpu.idle` (legacy) / `cpu.suspend` |
+| Network, per app | two small eBPF programs on the root cgroup (`cgroup_skb`, in and out) add up `skb->len` per cgroup and interface, so app names are those of the CPU row | the radio's `*.active` mA are shared out by bytes |
+| Wake-ups, per app | an eBPF program on the `sched_switch` tracepoint counts, per cgroup, how often its task was the first to run on a core that was idle | none: a count, not an energy |
 | Kernel wakelocks | `/sys/class/wakeup/*` (`wakeup_count`, `active_count`, `total_time_ms`, `prevent_suspend_time_ms`), `/sys/power/suspend_stats` | deltas per rollup |
 | Measured | fuel gauge `charge_counter` if present, else `current_now` integrated while awake (the suspended part uses the profile), and capacity % x `battery.capacity` over longer windows | "unaccounted" = measured - estimated |
 
@@ -28,13 +30,29 @@ It is device-agnostic. Per-device power profiles live in `share/profiles/<dt-com
 - **CPU.** One sample costs about 28-31 ms of CPU on the phones (~360 processes, timed read-only on both on 2026-12-19). That is about **0.10-0.11% of one core** at 30 s with the screen on, and **0.03%** at 120 s with it off. The daemon also records its own CPU time in each rollup (`omamobile-battery status`).
 - **No wakelock.** The daemon sleeps on `CLOCK_MONOTONIC`, so it never wakes a suspended phone. After resume it accounts the suspended time from the clocks.
 
+## Network use and wake-ups per app
+
+**What is counted.** Per app: bytes in and out, apart for Wi-Fi, mobile data and "other" (VPN, cable), and how often it took a processor core out of idle, apart for the screen being off. `omamobile-battery network` and `omamobile-battery wakeups` show it.
+
+**What is not.** No contents, no addresses, no names of sites, no times of single packets: the kernel programs keep only sums. The recorder sends nothing anywhere; the counts lie next to the rest of the history on this phone.
+
+- What stays inside the phone (`lo`) doesn't count.
+- Data through a VPN shows twice on purpose: as "other" for the app, and as Wi-Fi or mobile for the VPN's own service (`tailscaled`), which is what really left the phone. Only the latter uses the radio's power.
+- Android apps (Waydroid) have a network of their own; they count for the way out the phone uses at that moment, as `Android app <uid>`. Forwarded packets that belong to no process aren't counted.
+- What lived and ended between two samples is `(ended)`. A row keeps the 20 largest, the rest is `(other)`.
+- A core that wakes to handle an interrupt and goes back to sleep without running a task isn't in the count, and a wake-up is not an exit from suspend: for those see the wakelocks below it.
+
+**Switching it off.** Settings > Power & Battery > "Data use per app" and "Wake-ups per app", or `sudo omamobile-battery config set network_per_app off` (`wakeups_per_app`). The recorder then takes its programs out of the kernel within one sample. They are also gone whenever it isn't running, however it ended.
+
+**What it costs.** The network programs run once per packet, the other one at every task switch. Neither ever wakes the phone. To measure it: `sudo sysctl kernel.bpf_stats_enabled=1`, use the phone, `omamobile-battery status` (runs and ns each), then set it back to 0. `sudo python3 -I /path/to/test/kernel.py` tests the counters on a real kernel. Needs `CONFIG_CGROUP_BPF` and `CONFIG_BPF_EVENTS`; without them the recorder runs on and `status` says so.
+
 ## Commands
 
 ```
 omamobile-battery                       summary since the last full charge (or all data)
 omamobile-battery -H 6                  the last 6 hours
 omamobile-battery --since unplug|boot   since unplugged / since this boot
-omamobile-battery apps|components|wakeups [-n 20]
+omamobile-battery apps|components|network|wakeups [-n 20]
 omamobile-battery sessions              plug / unplug / full events
 omamobile-battery now                   reading right now
 omamobile-battery <any of the above> --json
@@ -63,6 +81,8 @@ This is meant for a quickshell / Omarchy system-monitor page. Every field is pla
                 "screen_on_s", "screen_off_s", "awake_s", "suspended_s", "plugged_s", "avg_brightness" },
   "components": [ { "id", "label", "mAh", "pct", "active_s" } ],
   "apps":       [ { "id", "label", "kind", "mAh", "pct", "cpu_s", "gpu_s" } ],
+  "network":    [ { "id", "kind", "wifi_in_kB", "wifi_out_kB", "mobile_in_kB", "mobile_out_kB", "other_in_kB", "other_out_kB" } ],
+  "cpu_wakeups": [ { "id", "kind", "times", "screen_off" } ],
   "wakeups":    [ { "name", "wakeups", "activations", "active_s", "prevent_suspend_s" } ],
   "suspend":  { "success", "fail" }, "events": [ { "event", "time", "capacity" } ],
   "profile":  { "name", "path", "how" }, "collector": { "self_cpu_s", "cpu_pct", "running" } }
@@ -78,13 +98,14 @@ What the Battery tab of the system monitor draws. `-H` is the range, `--bucket` 
 { "from", "to", "capacity_mAh", "running", "now": { as in --json, plus "discharging", "flow_mA" (+ = charging) },
   "level":  [[time, %, sure]],            sure = 0: worked out from plug events (rollups older than 0.2.0)
   "bands":  { "screen" | "sleep" | "charge": [[from, to, sure]] },
-  "parts": [id], "apps": [[id, kind]], "wakes": [name],
+  "parts": [id], "apps": [[id, kind]], "wakes": [name], "users": [[id, kind]],
   "buckets": [ { "t0", "t1", "bat" (share of time on battery), "mAh", "drop", "in" (mAh charged), "on", "awake", "susp", "sok", "sfail",
-                 "p": [[part, mAh, s]], "a": [[app, mAh, cpu s, gpu s, cpu s with the screen off]], "w": [[wake, wakeups, activations, ms]] } ],
+                 "p": [[part, mAh, s]], "a": [[app, mAh, cpu s, gpu s, cpu s with the screen off]], "w": [[wake, wakeups, activations, ms]],
+                 "n": [[user, kB Wi-Fi, kB mobile, kB other]], "c": [[user, wake-ups, with the screen off]] } ],
   "before": [[t0, t1, mAh, drop, screen on s]], "events": [[event, time, %]] }
 ```
 
-Time on the charger isn't battery use: `p` and `a` leave it out. The direction comes from the sign of the current, not from the gauge's status, which some kernels get wrong; the driver's sign is learned while no cable is in.
+Time on the charger isn't battery use: `p` and `a` leave it out; `n` and `c` have it all. The direction comes from the sign of the current, not from the gauge's status, which some kernels get wrong; the driver's sign is learned while no cable is in.
 
 ## Power profiles
 

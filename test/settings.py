@@ -30,9 +30,13 @@ with open("share/settings.d/50-battery-history.toml", "rb") as f:
     rows = tomllib.load(f)
 with open("share/settings-root.d/50-battery-history.conf") as f:
     actions = {x.split()[0]: x.split() for x in f if x.strip() and not x.startswith("#")}
-ok(len(rows) == len(actions) == 4, "four rows, four root actions")
+ok(len(rows) == len(actions) == 6, "six rows, six root actions")
 for sid, s in rows.items():
     name, regex, *command = actions[s["set"][1]]
+    if s["type"] == "bool":
+        ok(regex == "(on|off)" and command == ["/usr/bin/omamobile-battery", "config", "set", s["get_path"], "{value}"], sid + ": on or off")
+        ok(battery("config", "set", s["get_path"], "maybe").returncode == 2, sid + ": the recorder refuses anything else")
+        continue
     ok({v for v in range(12000) if re.fullmatch(regex, str(v))} == set(range(s["min"], s["max"] + 1)) and not re.fullmatch(regex, "0%d" % s["min"]),
        "%s: the root action takes exactly %d to %d" % (sid, s["min"], s["max"]))
     ok(command == ["/usr/bin/omamobile-battery", "config", "set", s["get_path"], "{value}"], sid + ": and changes this value")
@@ -48,5 +52,5 @@ try:
 except ValueError:
     now = {}
 ok(p.returncode == 0 and now.get("available") is True and all(now.get(s["get_path"]) == s["default"] for s in rows.values()),
-   "the defaults are the recorder's (%s%s)" % (p.stdout.strip()[:200], p.stderr.strip()[-200:]))
+   "the defaults are the recorder's (%s%s)" % (p.stdout.strip()[:300], p.stderr.strip()[-200:]))
 sys.exit(1 if failures else 0)
