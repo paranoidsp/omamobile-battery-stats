@@ -96,4 +96,61 @@ with tempfile.TemporaryDirectory() as d:
     rc = subprocess.run([*cmd, "--yes"], capture_output=True, env=env).returncode
     ok(rc == 0 and all(p.exists() for p in keep) and sorted(os.listdir(state)) == ["current-sign", "notes", "tuning.json"],
        "delete --yes: the history only, nothing outside its folder")
+
+# more of the restart during a fault: a wrong clock before it, charges and forecasts, the time in front, and nothing twice
+for name, shift in (("", 0), (", the clock was a year ahead before it", 365 * 86400), (", the clock stood in 1970 before it", -1_750_000_000)):
+    with tempfile.TemporaryDirectory() as d:
+        h = begin(d)
+        h.guarded(lambda: None)
+        r = row(0)
+        rollup(h, d, dict(r, t0=r["t0"] + shift, t1=r["t1"] + shift))
+        h.close()
+        with open(d + "/rollups.jsonl", "a") as f:
+            f.writelines(json.dumps(dict(row(i), front={"foot": 60})) + "\n" for i in (1, 2))
+        for n, x in (("charges", {"t0": 1_750_000_100, "t1": 1_750_000_800, "curve": []}), ("predictions", {"t0": 1_750_001_000, "t1": 1_750_001_000, "cap": 50})):
+            pathlib.Path(d, n + ".jsonl").write_text(json.dumps(x) + "\n")
+        for _ in range(2):                                      # and once more: nothing comes twice
+            h = begin(d)
+            h.guarded(lambda: None)
+            got = S.rollups(h.store.db)
+            front = sum(v for r in got for m, _k, _n, v in r.get("more", ()) if m == "app.screen_s")
+            ok((len(got), front, len(S.charges(h.store.db)), len(S.predictions(h.store.db))) == (3, 120, 1, 1),
+               "the files' newest rows, charge and forecast are added once" + name)
+            h.close()
+
+# a fault that ends without a restart: the waiting row knows more than the file (memory, temperatures), and that is kept
+with tempfile.TemporaryDirectory() as d:
+    h = begin(d)
+    os.mkdir(d + "/history.db")
+    h.guarded(lambda: None)
+    rollup(h, d, row(0))
+    h.held[0][1][0]["more"] = [["app.screen_s", "app", "foot", 7]]
+    os.rmdir(d + "/history.db")
+    S.Store(d + "/history.db").close()                          # the same database again, not a new one
+    s = S.Store(d + "/history.db")
+    s.write(s.db.execute, "INSERT INTO note VALUES('taken over', '{}')")
+    s.close()
+    rollup(h, d, row(1))
+    got = S.rollups(h.store.db)
+    ok(len(got) == 2 and got[0].get("more") == [["app.screen_s", "app", "foot", 7]], "what waited in memory goes before the file's copy")
+    h.close()
+
+# deleting always stops the recorder, and starts it unless it was off
+B.ROOT = ""
+os.environ.pop("OMB_STATE_DIR", None)
+for state, starts in (("active", True), ("activating", True), ("failed", True), ("inactive", False)):
+    with tempfile.TemporaryDirectory() as d:
+        pathlib.Path(d, "history.db").write_text("x")
+        asked, real = [], subprocess.run
+
+        def fake(cmd, **_kw):
+            assert cmd[0] == "systemctl"
+            asked.append((cmd[1], os.path.exists(d + "/history.db")))        # noqa: B023
+            return subprocess.CompletedProcess(cmd, 0, state + "\n", "")      # noqa: B023
+        subprocess.run = fake
+        try:
+            rc = B.cmd_delete(dict(B.DEFAULTS, STATE_DIR=d, RUN_DIR=d), ["--yes"])
+        finally:
+            subprocess.run = real
+        ok(rc == 0 and asked == [("is-active", True), ("stop", True)] + [("start", False)] * starts, "delete with the recorder %s: %s" % (state, [a for a, _ in asked]))
 sys.exit(1 if bad else 0)

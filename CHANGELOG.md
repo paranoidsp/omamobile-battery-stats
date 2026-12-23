@@ -3,6 +3,11 @@
 What changes for someone using the phone, newest first. A version is what `pacman -Q` shows (without the
 final `-1`). Features raise the middle number, fixes the last.
 
+## 0.5.2 (unreleased)
+
+- After a fault of the history's database nothing is missing in it any more, also when the phone was restarted meanwhile: what is only in the files is added at the next start. One row that can't be stored no longer holds up the ones after it.
+- Deleting the history always stops the recorder first, also one that is about to start again after a crash.
+
 ## 0.5.1 (unreleased)
 
 - Screen time per app: how long each app was in front with the screen on. Only its name, never a window's title; nothing at the lock.

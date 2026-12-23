@@ -49,7 +49,7 @@ import sys
 import time
 import zlib
 
-VERSION = "0.5.1"
+VERSION = "0.5.2"
 SCHEMA = "omamobile-battery-stats/1"
 TIMELINE_SCHEMA = "omamobile-battery-timeline/1"
 ROOT = os.environ.get("OMB_ROOT", "")
@@ -2320,6 +2320,10 @@ def cmd_tune(c, args):
 FRONT = ("screen", "app.screen_s", "s", "sum", (7, -1, -1))         # a metric of the store: seconds in front, per app
 
 
+def in_front_rows(r):
+    return [[FRONT[1], "app", k, v] for k, v in r.get("front", {}).items()]
+
+
 class History:
     """The same history once more as one SQLite file (lib/store.py), with what lib/modules.py measures. Whatever goes wrong here is
     logged and tried again later; the recorder and its files don't depend on it."""
@@ -2360,6 +2364,10 @@ class History:
             store.close()
             raise
         self.store = store
+        try:
+            self.catch_up()
+        except (KeyError, TypeError, ValueError, AttributeError, OverflowError) as e:        # an odd line, not the database
+            print("omamobile-battery: history.db: not caught up with the files: %r" % e, file=sys.stderr)
 
     def label(self, path):
         web = self.labeler.cg_web.get(path)
@@ -2378,21 +2386,49 @@ class History:
         self.held = [*self.held, (what, args)][-self.MOST:]
         self.guarded(self.put_held)
 
-    def put_held(self):
+    def take(self, what, *args):
+        """One of them into the store, once. One that SQLite refuses is left out (the files have it): it would block all others."""
+        import sqlite3
         find = {"rollup": "SELECT 1 FROM span WHERE step=0 AND t0=? AND t1=?", "prediction": "SELECT 1 FROM prediction WHERE t>=? AND t<=?"}
+        try:
+            r = args[0]
+            if what not in find or not self.store.db.execute(find[what], (int(r["t0"]), int(r["t1"]))).fetchone():
+                getattr(self.store, what)(*args)
+        except (KeyError, TypeError, ValueError, AttributeError, OverflowError, sqlite3.IntegrityError, sqlite3.DataError,
+                sqlite3.InterfaceError, sqlite3.ProgrammingError) as e:         # not OperationalError: that is the disk or the file
+            print("omamobile-battery: history.db: a %s left out: %r" % (what, e), file=sys.stderr)
+
+    def put_held(self):
         while self.held:
             what, args = self.held[0]
-            r, late = args[0], len(self.held) > 1 or self.fault
-            # one that waited can be there already: the files were taken over meanwhile
-            if not (late and what in find and self.store.db.execute(find[what], (int(r["t0"]), int(r["t1"]))).fetchone()):
-                try:
-                    getattr(self.store, what)(*args)
-                except (KeyError, TypeError, ValueError, AttributeError) as e:         # the row, not the file: it would block all others
-                    print("omamobile-battery: history.db: a %s left out: %r" % (what, e), file=sys.stderr)
+            self.take(what, *args)
             self.held.pop(0)
 
+    def catch_up(self):
+        """What the files have and the store doesn't: the recorder ended during a fault, or between the two. By the place in the file,
+        not by the clock, which can have been wrong."""
+        db, waiting = self.store.db, {(r["t0"], r["t1"]) for what, (r, *_) in self.held if what == "rollup"}
+        rows = [r for p in detail_paths(self.c) for r in read_rows(p)]
+        last = db.execute("SELECT t0, t1 FROM span WHERE step=0 ORDER BY id DESC LIMIT 1").fetchone()
+        at = next((i for i in range(len(rows) - 1, -1, -1) if (rows[i]["t0"], rows[i]["t1"]) == last), None)
+        if at is not None:
+            rows = rows[at + 1:]
+        else:                                    # the last one is no longer in the file: only what no span covers
+            end = db.execute("SELECT max(t1) FROM span").fetchone()[0] or 0
+            rows = [r for r in rows if r["t0"] >= end]
+        for r in rows:
+            if (r["t0"], r["t1"]) not in waiting:                  # that one knows more, and comes next
+                self.take("rollup", dict(r, more=in_front_rows(r)))
+        have = {t for t, in db.execute("SELECT t0 FROM charge WHERE running=0")}
+        for r in read_rows(os.path.join(self.c["STATE_DIR"], "charges.jsonl")):
+            if r["t0"] not in have:
+                self.take("charge", r, False)
+        end = db.execute("SELECT max(t) FROM prediction").fetchone()[0] or 0
+        for r in read_rows(os.path.join(self.c["STATE_DIR"], "predictions.jsonl"), end + 1):
+            self.take("prediction", r)
+
     def rollup(self, rec):
-        more = [[FRONT[1], "app", k, v] for k, v in rec["front"].items()]
+        more = in_front_rows(rec)
         try:
             if self.mods:
                 more += self.mods.values()
@@ -2413,7 +2449,7 @@ class History:
 
     def charge(self, rec, running):
         if running:                              # written again with the next rollup anyway
-            self.guarded(lambda: self.store.charge(rec, True))
+            self.guarded(lambda: self.take("charge", rec, True))
         else:
             self.hold("charge", rec, False)
 
@@ -2459,10 +2495,10 @@ class Daemon:
         rec["profile"] = self.prof.name
         append_lines(path, [dump(rec)])
         self.last_disk = time.monotonic()
+        self.history.rollup(rec)                 # first: a charge can open the store, and that reads the files
         for r in self.charge.done:
             self.history.charge(r, False)
         self.charge.done = []
-        self.history.rollup(rec)
         if self.charge.rec:
             self.history.charge(self.charge.rec, True)
         try:
@@ -3713,8 +3749,9 @@ def cmd_delete(c, args):
     import subprocess
     unit, rc = "omamobile-battery-stats.service", 0
     here = not ROOT and "OMB_STATE_DIR" not in os.environ        # not in a test
-    was = here and subprocess.run(["systemctl", "is-active", "--quiet", unit]).returncode == 0
-    if was and subprocess.run(["systemctl", "stop", unit]).returncode:
+    # always stopped: one that waits for its restart after a crash isn't active, and could start in the middle
+    was = here and subprocess.run(["systemctl", "is-active", unit], capture_output=True, text=True).stdout.strip() != "inactive"
+    if here and subprocess.run(["systemctl", "stop", unit]).returncode:
         print("the recorder didn't stop; nothing was deleted", file=sys.stderr)
         return 1
     try:
