@@ -13,8 +13,8 @@ import time
 
 CAP = 3800.0
 APPS = {                      # name: (kind, share of app energy with the screen on, share with it off)
-    "com.anthropic.Claude": ("app", 26, 3), "org.chromium.Chromium": ("app", 20, 2), "web:music.youtube.com": ("app", 8, 22),
-    "foot": ("app", 6, 1), "org.gnome.Maps": ("app", 5, 0), "omamessages": ("app", 3, 2), "web:discord.com": ("app", 6, 5),
+    "com.anthropic.Claude": ("app", 26, 3), "org.chromium.Chromium": ("app", 20, 2), "YouTube Music": ("app", 8, 22),
+    "foot": ("app", 6, 1), "org.gnome.Maps": ("app", 5, 0), "omamessages": ("app", 3, 2), "Discord": ("app", 6, 5),
     "wayland-wm@hyprland.desktop": ("session", 14, 2), "omarchy-shell": ("session", 6, 3), "kernel": ("kernel", 3, 9),
     "kernel (irq, exited)": ("kernel", 3, 10), "gpu (unattributed)": ("system", 5, 0), "tailscaled": ("system-service", 1, 14),
     "ModemManager": ("system-service", 0.5, 4), "systemd-journald": ("system-service", 0.7, 5),
@@ -113,14 +113,14 @@ def main(argv):
                              round(0 if on > dt / 2 else cpu * x / tot, 1)] for k, x in w.items() if x}
             if net:
                 r["net"], r["cpuwake"], r["seen"] = {}, {}, [round(awake + susp)] * 2
-                for k, m in (("org.chromium.Chromium", 9e4), ("com.anthropic.Claude", 6e3), ("web:music.youtube.com", 3e4),
-                             ("web:discord.com", 8e3), ("tailscaled", 900), ("org.gnome.Maps", 2e4)):
+                for k, m in (("org.chromium.Chromium", 9e4), ("com.anthropic.Claude", 6e3), ("YouTube Music", 3e4),
+                             ("Discord", 8e3), ("tailscaled", 900), ("org.gnome.Maps", 2e4)):
                     b = int(m * r["apps"].get(k, [0, 0])[1] * rng.uniform(.4, 1.6)) // 100      # kB
                     home = plug or load < .5
                     r["net"][k] = ["app", b, b // 9, 0, 0, 0, 0] if home else ["app", 0, 0, b, b // 9, 0, 0]
                 r["net"]["foot"] = ["app", 0, 0, 0, 0, b // 9, b // 40]          # over the VPN
                 for k in r["apps"]:
-                    often = {"org.chromium.Chromium": 9, "com.anthropic.Claude": 4, "web:music.youtube.com": 25, "tailscaled": 3}.get(k, .4)
+                    often = {"org.chromium.Chromium": 9, "com.anthropic.Claude": 4, "YouTube Music": 25, "tailscaled": 3}.get(k, .4)
                     n = int(often * (awake - on) * rng.uniform(.5, 1.5))
                     if n:
                         r["cpuwake"][k] = [r["apps"][k][0], n + int(often * 3 * on), n]
