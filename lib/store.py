@@ -41,6 +41,7 @@ CREATE TABLE event (id INTEGER PRIMARY KEY, at INTEGER NOT NULL, grp INTEGER NOT
 CREATE INDEX event_at ON event(at);
 CREATE TABLE charge(id INTEGER PRIMARY KEY, t0 INTEGER NOT NULL, t1 INTEGER NOT NULL, running INTEGER NOT NULL DEFAULT 0,
   data TEXT NOT NULL, UNIQUE (t0, t1)) STRICT;
+CREATE TABLE note(name TEXT PRIMARY KEY, v ANY) STRICT;
 CREATE TABLE prediction(id INTEGER PRIMARY KEY, t INTEGER NOT NULL, data TEXT NOT NULL) STRICT;
 CREATE INDEX prediction_time ON prediction(t);
 """
@@ -200,7 +201,7 @@ class Store:
         v.update({("suspend." + k, "", ""): x for k, x in r.get("susp", {}).items()})
         v.update({(m, kind, name): x for m, kind, name, x in r.get("more", ())})
         t0, t1 = int(r["t0"]), int(r["t1"])
-        grp = int(r.get("chg_s", r.get("plug_s", 0)) > (t1 - t0) / 2)
+        grp = charging(r)
         sid = self.db.execute("INSERT INTO span(step,t0,t1,awake_s,asleep_s,grp,n,boot) VALUES(?,?,?,?,?,?,?,?)",
                               (step, t0, t1, r["awake_s"], r["susp_s"], grp, r.get("n", 1), self.boot(r.get("boot")))).lastrowid
         self.db.executemany("INSERT INTO value VALUES(?,?,?,?)",
@@ -330,29 +331,59 @@ class Store:
 
     # ---- the files from before
     def take_over(self, folder):
-        """Read the .jsonl history of this recorder's earlier versions. The files stay as they are; again adds only what is new."""
+        """Read the .jsonl history of this recorder's earlier versions, once in the life of this file: later the old version may have made
+        hours of what is here as recorded. The files stay as they are. Says how much came from where, and how many rows were unusable."""
         return self.write(self._take_over, folder)
 
     def _take_over(self, folder):
+        if self.db.execute("SELECT 1 FROM note WHERE name='taken over'").fetchone():
+            return {}
         count = {}
-        for f, step in (("days.jsonl", DAY), ("history.jsonl", 3600), ("rollups.jsonl.2", 0), ("rollups.jsonl.1", 0), ("rollups.jsonl", 0)):
-            for r in read_rows(os.path.join(folder, f)):
-                same = self.db.execute("SELECT 1 FROM span WHERE step=? AND t0=? AND t1=?", (step, int(r["t0"]), int(r["t1"])))
-                if not same.fetchone():
-                    self._rollup(r, step)
-                    count[f] = count.get(f, 0) + 1
-        for step, up in ((3600, DAY), (0, 3600)):               # the hours are also in the days: say so, or they count twice
-            self.db.execute("UPDATE span SET up=(SELECT u.id FROM span u WHERE u.step=? AND u.grp=span.grp AND u.t0<=span.t0 "
-                            "AND u.t1>=span.t1) WHERE step=? AND up IS NULL", (up, step))
-        for r in read_rows(os.path.join(folder, "charges.jsonl")):
-            n = self.db.execute("INSERT OR IGNORE INTO charge(t0,t1,data) VALUES(?,?,?)", (r["t0"], r["t1"], dump(r))).rowcount
-            count["charges.jsonl"] = count.get("charges.jsonl", 0) + n
-        have = {d for d, in self.db.execute("SELECT data FROM prediction")}
-        for r in read_rows(os.path.join(folder, "predictions.jsonl")):
-            if dump(r) not in have:
-                self.db.execute("INSERT INTO prediction(t,data) VALUES(?,?)", (r["t1"], dump(r)))
-                count["predictions.jsonl"] = count.get("predictions.jsonl", 0) + 1
-        return {k: n for k, n in count.items() if n}
+
+        def add(source, put, r):
+            self.db.execute("SAVEPOINT one")
+            try:
+                put(r)
+                count[source] = count.get(source, 0) + 1
+            except sqlite3.OperationalError:                    # the disk, not the row
+                raise
+            except (KeyError, TypeError, ValueError, AttributeError, sqlite3.Error):
+                self.db.execute("ROLLBACK TO one")
+                self.known = False
+                self.load()
+                count["unusable"] = count.get("unusable", 0) + 1
+            self.db.execute("RELEASE one")
+
+        def rows(name):
+            return read_rows(os.path.join(folder, name))
+        detail = [r for f in ("rollups.jsonl.2", "rollups.jsonl.1", "rollups.jsonl") for r in rows(f)]
+        hours = list(rows("history.jsonl"))
+        # cut off while hours were on their way into the history: they are in no other file, and their days aren't complete
+        try:
+            with open(os.path.join(folder, "moving.json")) as f:
+                moving = json.load(f)
+            late = moving["rows"] if moving["last"] not in detail else []
+        except (FileNotFoundError, ValueError, KeyError, TypeError):
+            late = []
+        hours += [r for r in late if r not in hours]
+        remake = {r["t0"] // DAY for r in late}
+        for r in rows("days.jsonl"):
+            if r["t0"] // DAY not in remake:
+                add("days", lambda r: self._rollup(r, DAY), r)
+        for r in hours:
+            add("hours", lambda r: self._rollup(r, 3600), r)
+        for r in {dump(r): r for r in detail}.values():         # a cut can leave a row in two of the files
+            add("as recorded", self._rollup, r)
+        # the hours are also in the days: say so, or they count twice
+        self.db.execute("UPDATE span SET up=(SELECT u.id FROM span u WHERE u.step=? AND u.grp=span.grp AND u.t0<=span.t0 "
+                        "AND u.t1>=span.t1) WHERE step=3600", (DAY,))
+        for r in rows("charges.jsonl"):
+            add("charges", lambda r: self.db.execute("INSERT OR IGNORE INTO charge(t0,t1,data) VALUES(?,?,?)",
+                                                     (r["t0"], r["t1"], dump(r))), r)
+        for r in rows("predictions.jsonl"):
+            add("predictions", lambda r: self.db.execute("INSERT INTO prediction(t,data) VALUES(?,?)", (r["t1"], dump(r))), r)
+        self.db.execute("INSERT INTO note VALUES('taken over', ?)", (dump(count),))
+        return count
 
 
 # ---------------------------------------------------------------- reading
@@ -418,6 +449,16 @@ def charges(db, since=0):
 
 def predictions(db, since=0):
     return [json.loads(d) for d, in db.execute("SELECT data FROM prediction WHERE t>=? ORDER BY t, id", (since,))]
+
+
+def charging(r):
+    """1: a charging rollup. The same rule as in the .jsonl files (on_battery), so that their hours find their days."""
+    span = r["awake_s"] + r["susp_s"]
+    if span <= 0:
+        return 1
+    if "dis_s" in r:
+        return int(r["dis_s"] / span < .5)
+    return int(r.get("plug_s", 0) >= span / 2 and r.get("meas", {}).get("cap_drop", 0) <= 1)
 
 
 def used(db):

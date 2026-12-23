@@ -38,6 +38,7 @@ class History(unittest.TestCase):
         self.addCleanup(t.cleanup)
         self.d = pathlib.Path(t.name)
         self.s = S.Store(str(self.d / "history.db"))
+        self.s.db.execute("PRAGMA synchronous=OFF")             # only here, for speed
         self.addCleanup(self.s.close)
 
     def synth(self, days):
