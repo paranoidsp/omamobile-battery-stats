@@ -3,6 +3,10 @@
 What changes for someone using the phone, newest first. A version is what `pacman -Q` shows (without the
 final `-1`). Features raise the middle number, fixes the last.
 
+## 0.4.1 (unreleased)
+
+- Web pages opened as an app count as the browser, never by their address; also in what was recorded before. A web app you installed goes by its own name.
+
 ## 0.4.0 (unreleased)
 
 - Data use per app: how much each app sent and received over Wi-Fi, mobile data and the VPN (`omamobile-battery network`). Only sums; never what or with whom.
