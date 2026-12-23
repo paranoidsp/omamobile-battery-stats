@@ -30,6 +30,7 @@ with open("share/settings.d/50-battery-history.toml", "rb") as f:
     rows = tomllib.load(f)
 with open("share/settings-root.d/50-battery-history.conf") as f:
     actions = {x.split()[0]: x.split() for x in f if x.strip() and not x.startswith("#")}
+ok(actions.pop("battery_history_delete", [])[1:] == ["yes", "/usr/bin/omamobile-battery", "history", "delete", "--yes"], "deleting is asked for in Settings itself")
 ok(len(rows) == len(actions) == 6, "six rows, six root actions")
 for sid, s in rows.items():
     name, regex, *command = actions[s["set"][1]]

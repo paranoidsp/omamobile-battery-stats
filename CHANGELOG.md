@@ -3,6 +3,15 @@
 What changes for someone using the phone, newest first. A version is what `pacman -Q` shows (without the
 final `-1`). Features raise the middle number, fixes the last.
 
+## 0.5.1 (unreleased)
+
+- Screen time per app: how long each app was in front with the screen on. Only its name, never a window's title; nothing at the lock.
+- Also kept from now on: memory per app, temperatures, storage, mobile signal.
+- `omamobile-battery history day|week|month`: all of it by hour or by day, for the History tab in the system monitor.
+- The history is also written to a database, `history.db`, which starts with everything recorded so far. The files stay as they are for now; the database has the same size limit, on its own.
+- `omamobile-battery history delete --yes` deletes all of it on this phone; Settings > Power & Battery has a row for it that asks first. What was learned about the battery stays.
+- A web app's window counts as the browser in Brave, Edge, Vivaldi and other browsers too, never by its address.
+
 ## 0.4.1 (unreleased)
 
 - Web pages opened as an app count as the browser, never by their address; also in what was recorded before. A web app you installed goes by its own name.

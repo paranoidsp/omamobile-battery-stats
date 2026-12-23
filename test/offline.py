@@ -262,6 +262,12 @@ ok(2 <= len(lines) <= 8, "RAM-first: %d disk rollups for 60 samples (window 900 
 live = json.load(open(os.path.join(RUN, "current.json")))
 ok(live["pid"] == os.getpid() and "window" in live, "live window mirrored to RUN_DIR/current.json")
 ok(oct(os.stat(roll).st_mode & 0o777) == "0o644", "rollups readable by the desktop user (0644)")
+store_ = omb.lib("store")
+db_ = store_.connect_ro(os.path.join(STATE, "history.db"))
+there_ = store_.rollups(db_)
+db_.close()
+ok([(r["t0"], r["t1"], r["apps"]) for r in there_] == [(r["t0"], r["t1"], r["apps"]) for r in lines] and any(r.get("more") for r in there_),
+   "the store has the same rollups as the files, with what the modules measured (%d)" % len(there_))
 tot = omb.merge(lines)
 ok(abs(tot["susp_s"] - 600) < 1, "suspend time from CLOCK_BOOTTIME - CLOCK_MONOTONIC = %.0f s" % tot["susp_s"])
 comp = tot["comp"]

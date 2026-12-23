@@ -15,6 +15,10 @@ for file in share/profiles/*.json; do
 done
 install -Dm644 share/settings.d/50-battery-history.toml "$destination/usr/share/omamobile/settings.d/50-battery-history.toml"
 install -Dm644 share/settings-root.d/50-battery-history.conf "$destination/usr/share/omamobile/settings-root.d/50-battery-history.conf"
+for file in store modules; do
+  install -Dm644 "lib/$file.py" "$destination/usr/lib/omamobile-battery-stats/$file.py"
+done
+install -Dm755 lib/history.py "$destination/usr/lib/omamobile-battery-stats/history.py"
 install -Dm644 version "$destination/usr/share/omamobile-battery-stats/version"
 install -Dm644 vendor/systemd/system/omamobile-battery-stats.service \
   "$destination/usr/lib/systemd/system/omamobile-battery-stats.service"
