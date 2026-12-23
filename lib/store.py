@@ -16,6 +16,7 @@ import json
 import os
 import secrets
 import sqlite3
+from itertools import zip_longest
 
 VERSION = 1
 SCHEMA = """
@@ -49,6 +50,9 @@ DAY = 86400
 FOREVER = -1
 MB = 1_000_000
 STEPS = (0, 3600, DAY)
+PREDICTIONS = 13000                     # the newest that stay: 90 days at one every 10 minutes. By number, a clock can be wrong
+BROWSER = "org.chromium.Chromium"       # as in bin/omamobile-battery
+SITES = ("web:", "chrome-app:")
 COL = {0: "keep_detail", 3600: "keep_hour", DAY: "keep_day"}
 
 # a rollup's fields <-> metrics; the numbers of a row stand in this order after its kind
@@ -185,6 +189,7 @@ class Store:
         return self.write(self._rollup, r)
 
     def _rollup(self, r, step=0):
+        r = no_sites(r)
         v = {("battery." + k, "", ""): r[k] for k in TOP if k in r}
         v.update({("screen." + k, "", ""): x for k, x in r.get("scr", {}).items()})
         v.update({("measured." + k, "", ""): x for k, x in r.get("meas", {}).items() if x is not None})
@@ -245,6 +250,7 @@ class Store:
         last = self.db.execute("SELECT t1 FROM span WHERE step=0 ORDER BY id DESC LIMIT 1").fetchone()
         if not last:
             return
+        self.db.execute("DELETE FROM prediction WHERE id<=(SELECT max(id) FROM prediction)-?", (PREDICTIONS,))
         for src, dst in ((0, 3600), (3600, DAY)):
             self._roll(src, dst, last[0] - last[0] % dst)
         for step in STEPS:
@@ -263,7 +269,7 @@ class Store:
                     self._drop(old)
 
     def _drop_oldest(self):
-        """Charges and predictions stay: they are small, and the estimates learn from them."""
+        """Charges stay: they are small, and the estimates learn from them."""
         old = self.db.execute("SELECT id FROM span ORDER BY t0, step LIMIT 200").fetchall()
         if len(old) < 200:
             return False
@@ -449,6 +455,26 @@ def charges(db, since=0):
 
 def predictions(db, since=0):
     return [json.loads(d) for d, in db.execute("SELECT data FROM prediction WHERE t>=? ORDER BY t, id", (since,))]
+
+
+def no_sites(r):
+    """Rows from before 0.4.1 name the sites of web apps. No address gets into this file: they count as the browser."""
+    r = dict(r)
+    for part in ("apps", "net", "cpuwake"):
+        if any(k.startswith(SITES) for k in r.get(part, ())):
+            out = {}
+            for k, v in r[part].items():
+                k = BROWSER if k.startswith(SITES) else k
+                old = out.get(k)
+                out[k] = [old[0], *(a + b for a, b in zip_longest(old[1:], v[1:], fillvalue=0))] if old else v
+            r[part] = out
+    if any(m[2].startswith(SITES) for m in r.get("more", ())):
+        out = {}
+        for metric, kind, name, v in r["more"]:
+            k = (metric, "app", BROWSER) if name.startswith(SITES) else (metric, kind, name)
+            out[k] = out.get(k, 0) + v
+        r["more"] = [[*k, v] for k, v in out.items()]
+    return r
 
 
 def charging(r):

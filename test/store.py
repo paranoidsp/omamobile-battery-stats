@@ -121,6 +121,25 @@ class History(unittest.TestCase):
         self.assertEqual(left[-1], rows[-1])
         self.assertEqual(S.charges(self.s.db), [{"t0": 5, "t1": 900}])
 
+    def test_no_address_gets_in_and_old_predictions_go(self):
+        r = self.window()
+        for part, row in (("apps", ["app", 1.5, 0, 0.5, 0]), ("net", ["app", 5, 0, 0, 0, 0, 0]), ("cpuwake", ["app", 4, 1])):
+            r[part] = {"web:secret.example": row, S.BROWSER: row, "chrome-app:secret": row, "foot": row}
+        self.s.add_metrics([("memory", "mem.app", "MB", "avg"), ("memory", "mem.app_max", "MB", "max")])
+        r["more"] = [["mem.app", "app", "web:secret.example", 5], ["mem.app", "app", "foot", 7]]
+        (self.d / "rollups.jsonl").write_text(S.dump(r))
+        self.s.take_over(str(self.d))
+        self.s.rollup(dict(r, t0=r["t1"], t1=r["t1"] + 300))
+        for got in S.rollups(self.s.db):
+            self.assertEqual((got["apps"][S.BROWSER], got["net"][S.BROWSER][1], got["cpuwake"][S.BROWSER]), (["app", 4.5, 0, 1.5, 0], 15, ["app", 12, 3]))
+            self.assertEqual(sorted(got["more"]), [["mem.app", "app", "foot", 7], ["mem.app", "app", S.BROWSER, 5]])
+        self.assertNotIn("secret", " ".join(self.s.db.iterdump()))
+        S.PREDICTIONS = 3
+        for i in range(5):
+            self.s.prediction({"t0": i, "t1": i})
+        self.s.thin()
+        self.assertEqual([p["t0"] for p in S.predictions(self.s.db)], [2, 3, 4])
+
     def test_a_failed_write_leaves_nothing_behind(self):
         r = self.window()
         with self.assertRaises(sqlite3.Error):
