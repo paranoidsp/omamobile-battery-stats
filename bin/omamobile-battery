@@ -4,12 +4,13 @@
 
   omamobile-battery [summary] [--since full|unplug|boot] [-H HOURS] [-n N] [--json]
                                  per-app and per-component use, drain rates, wakeups
-  omamobile-battery apps|components|wakeups [same options]
+  omamobile-battery apps|components|network|wakeups [same options]
   omamobile-battery sessions [-H HOURS]   charge / discharge sessions
   omamobile-battery now [--json]          battery reading right now
-  omamobile-battery timeline [-H HOURS] [--bucket S] [--before HOURS]
+  omamobile-battery timeline [-H HOURS] [--bucket S] [--before HOURS] [--use]
                                  the battery page's data (JSON): level, screen / sleep / charging, and
-                                 what used power in every bucket (0 = as recorded)
+                                 what used power in every bucket (0 = as recorded);
+                                 --use: with the network use and wake-ups per app
   omamobile-battery charges [-H HOURS] [--json]
                                  every charge: levels, time, charger; --json has the whole curve
   omamobile-battery accuracy [-H HOURS] [--json]
@@ -35,17 +36,20 @@ Android's BatteryStats, and compared with what the fuel gauge measured.
 Config: /etc/omamobile/battery-stats.conf (KEY=VALUE), then battery-stats.settings.conf beside it (`config set`).
 Test hooks: OMB_ROOT, OMB_STATE_DIR, OMB_RUN_DIR, OMB_CONF, OMB_SHARE.
 """
+import ctypes
+import fnmatch
 import glob
 import json
 import math
 import os
 import re
 import signal
+import struct
 import sys
 import time
 import zlib
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 SCHEMA = "omamobile-battery-stats/1"
 TIMELINE_SCHEMA = "omamobile-battery-timeline/1"
 ROOT = os.environ.get("OMB_ROOT", "")
@@ -68,6 +72,8 @@ DEFAULTS = {
     "HISTORY_MAX_MB": "50",
     "HISTORY_PRUNE_MB": "10",
     "APPS_PER_ROLLUP": "30",
+    "PER_APP_NETWORK": "on",
+    "PER_APP_WAKEUPS": "on",
     "WAKEUPS_PER_ROLLUP": "25",
     "PROFILE": "auto",
     "GPS_PROCS": "geoclue gpsd",
@@ -79,6 +85,7 @@ DEFAULTS = {
     "CELL_BYTES_PER_S": "2000000",
 }
 
+NET_FIELDS = ("wifi_in_kB", "wifi_out_kB", "mobile_in_kB", "mobile_out_kB", "other_in_kB", "other_out_kB")
 COMPONENT_LABELS = {
     "screen": "Screen", "cpu": "CPU (apps and system)", "cpu_awake": "Awake base (CPU idle, not suspended)",
     "suspend": "Suspended (deep idle)", "gpu": "GPU", "wifi": "Wi-Fi", "cell": "Mobile network",
@@ -95,6 +102,17 @@ RANGES = {
     "SAMPLE_INTERVAL": ("measure_screen_on", 10, 300),
     "SAMPLE_INTERVAL_SCREEN_OFF": ("measure_screen_off", 60, 900),
 }
+
+
+# settings that are on or off: name in `config`. Anything else than off counts as on, like the default.
+SWITCHES = {
+    "PER_APP_NETWORK": "network_per_app",
+    "PER_APP_WAKEUPS": "wakeups_per_app",
+}
+
+
+def turned_on(c, k):
+    return str(c.get(k)).strip().lower() not in ("off", "0", "no", "false")
 
 
 def in_range(k, v):
@@ -128,7 +146,7 @@ def read_conf(path):
 
 def conf():
     c = dict(DEFAULTS, **read_conf(CONF_PATH))
-    c.update((k, v) for k, v in read_conf(USER_CONF_PATH).items() if k in RANGES)
+    c.update((k, v) for k, v in read_conf(USER_CONF_PATH).items() if k in RANGES or k in SWITCHES)
     if os.environ.get("OMB_STATE_DIR"):
         c["STATE_DIR"] = os.environ["OMB_STATE_DIR"]
     if os.environ.get("OMB_RUN_DIR"):
@@ -576,10 +594,15 @@ def read_stat_cpus():
     return out
 
 
-def read_cgroups():
-    """cgroup path -> CPU time its own processes used so far (us), those that have ended included."""
+def read_cgroups(ids):
+    """cgroup path -> CPU time its own processes used so far (us), those that have ended included.
+    ids gets {cgroup id: path}; the id is the number of the directory."""
     total, root = {}, P("/sys/fs/cgroup")
     for d, _subs, files in os.walk(root):
+        try:
+            ids[os.stat(d).st_ino] = d[len(root):] or "/"
+        except OSError:
+            continue
         if d == root or "cpu.stat" not in files:
             continue
         for line in (rd(d + "/cpu.stat") or "").splitlines():
@@ -683,8 +706,9 @@ def screen_state(src):
 
 def snapshot(src):
     wall, mono, boot = clocks()
+    ids = {}
     s = {"wall": wall, "mono": mono, "boot": boot, "cpus": read_stat_cpus(),
-         "tis": [read_tis(p["path"]) for p in src.policies], "procs": read_procs(), "cgs": read_cgroups()}
+         "tis": [read_tis(p["path"]) for p in src.policies], "procs": read_procs(), "cgs": read_cgroups(ids), "cg_ids": ids}
     b = src.battery
     if b:
         s["bat"] = {"cap": rdi(b + "/capacity"), "status": rd(b + "/status"), "ua": rdi(b + "/current_now"),
@@ -720,6 +744,9 @@ def label_cgroup(cg):
     parts = [p for p in cg.split("/") if p]
     if not parts:
         return "system", "init/kernel"
+    if in_container(cg):                             # Android groups by user, and every app is a user of its own
+        uid = next((p[4:] for p in parts if p.startswith("uid_") and p[4:].isdigit()), None)
+        return "app", "Android app %s" % uid if uid and int(uid) >= 10000 else "Android"
     leaf = unescape(parts[-1])
     if leaf.startswith("app-") and (leaf.endswith(".scope") or leaf.endswith(".service")):
         x = leaf[4:].rsplit(".", 1)[0]
@@ -905,6 +932,327 @@ class GpuClients:
             del self.fds[pid]
 
 
+# ---------------------------------------------------------------- per app: network use, and who wakes the processor
+# Two small eBPF programs count in the kernel, because /proc has neither per app. They see no contents and no addresses:
+# a packet adds its length to (cgroup, interface, direction), and a task that is the first to run on an idle core adds one
+# to its cgroup. They hang on file descriptors of the recorder: when it ends, however it ends, the kernel removes them.
+
+BPF_MAP_CREATE, BPF_MAP_LOOKUP, BPF_MAP_DELETE, BPF_MAP_NEXT = 0, 1, 3, 4
+BPF_PROG_LOAD, BPF_RAW_TRACEPOINT_OPEN, BPF_LINK_CREATE = 5, 17, 28
+MAP_HASH, MAP_PERCPU_ARRAY = 1, 6
+PROG_CGROUP_SKB, PROG_RAW_TRACEPOINT = 8, 17
+MAP_FULL = 8192                                      # entries; the reader removes those of cgroups that are gone
+
+
+def ins(op, dst=0, src=0, off=0, imm=0):
+    return struct.pack("<BBhi", op, dst | src << 4, off, imm)
+
+
+def map_ref(dst, fd):
+    return ins(0x18, dst, 1, 0, fd) + ins(0)
+
+
+def assemble(*code):
+    """Joins instructions. A str is a mark; (op, register, value, mark) jumps to it when the register has that value."""
+    at, n = {}, 0
+    for x in code:
+        if isinstance(x, str):
+            at[x] = n
+        else:
+            n += len(x) // 8 if isinstance(x, bytes) else 1
+    out = b""
+    for x in code:
+        if isinstance(x, tuple):
+            op, reg, value, mark = x
+            out += ins(op, reg, 0, at[mark] - len(out) // 8 - 1, value)
+        elif isinstance(x, bytes):
+            out += x
+    return out
+
+
+JUMP, IF_EQ, IF_NOT = 0x05, 0x15, 0x55
+
+
+def net_prog(fd, direction):
+    """r6 = packet, r7 = length. On the stack: key at -16 {cgroup, interface, direction}, value at -32 {bytes, packets}."""
+    find = map_ref(1, fd) + ins(0xbf, 2, 10) + ins(0x07, 2, imm=-16)
+    return assemble(
+        ins(0xbf, 6, 1), ins(0x61, 8, 6, 40),        # r8 = ctx->ifindex
+        (IF_EQ, 8, 1, "pass"),                       # lo: the phone talking to itself
+        ins(0x61, 7, 6, 0),                          # r7 = ctx->len
+        ins(0xbf, 1, 6), ins(0x85, imm=79),          # r0 = bpf_skb_cgroup_id(ctx)
+        ins(0x7b, 10, 0, -16), ins(0x63, 10, 8, -8), ins(0x62, 10, 0, -4, direction),
+        find, ins(0x85, imm=1),                      # bpf_map_lookup_elem
+        (IF_EQ, 0, 0, "new"),
+        ins(0xdb, 0, 7, 0), ins(0xb7, 1, imm=1), ins(0xdb, 0, 1, 8),      # atomic: += length, += 1 packet
+        (JUMP, 0, 0, "pass"),
+        "new", ins(0x7b, 10, 7, -32), ins(0x7a, 10, 0, -24, 1),
+        find, ins(0xbf, 3, 10), ins(0x07, 3, imm=-32), ins(0xb7, 4, imm=1), ins(0x85, imm=2),       # unless another core was faster
+        "pass", ins(0xb7, 0, imm=1), ins(0x95))      # always 1: let the packet through
+
+
+def wake_prog(flag_fd, count_fd):
+    """At a task switch `current` is the task that stops. The idle task sets the core's flag; the next task that stops there
+    is the one that ended the idling, so it gets the count and clears the flag."""
+    find = map_ref(1, count_fd) + ins(0xbf, 2, 10) + ins(0x07, 2, imm=-16)
+    return assemble(
+        ins(0x85, imm=14), ins(0xbf, 6, 0),          # r6 = pid and tgid, 0 = idle
+        ins(0x62, 10, 0, -4, 0), map_ref(1, flag_fd), ins(0xbf, 2, 10), ins(0x07, 2, imm=-4), ins(0x85, imm=1),
+        (IF_EQ, 0, 0, "end"), ins(0xbf, 7, 0),       # r7 = the core's flag
+        (IF_NOT, 6, 0, "task"),
+        ins(0x7a, 7, 0, 0, 1), (JUMP, 0, 0, "end"),
+        "task", ins(0x79, 1, 7, 0), (IF_EQ, 1, 0, "end"),
+        ins(0x7a, 7, 0, 0, 0), ins(0x85, imm=80), ins(0x7b, 10, 0, -16),  # key = bpf_get_current_cgroup_id()
+        find, ins(0x85, imm=1), (IF_EQ, 0, 0, "new"),
+        ins(0xb7, 1, imm=1), ins(0xdb, 0, 1, 0), (JUMP, 0, 0, "end"),
+        "new", ins(0x7a, 10, 0, -24, 1), find, ins(0xbf, 3, 10), ins(0x07, 3, imm=-24), ins(0xb7, 4, imm=1), ins(0x85, imm=2),
+        "end", ins(0xb7, 0, imm=0), ins(0x95))
+
+
+class Bpf:
+    """The bpf() system call; Python has no name for it, and a library would be a new dependency."""
+
+    def __init__(self):
+        nr = {"x86_64": 321, "aarch64": 280}.get(os.uname().machine)
+        if nr is None or ROOT:
+            raise OSError("no bpf() here")
+        self.nr, self.fds = nr, []
+        self.progs = []
+        self.libc = ctypes.CDLL(None, use_errno=True)
+
+    def call(self, cmd, attr):
+        buf = ctypes.create_string_buffer(attr, max(128, len(attr)))
+        r = self.libc.syscall(ctypes.c_long(self.nr), ctypes.c_long(cmd), buf, ctypes.c_ulong(len(buf)))
+        if r < 0:
+            e = ctypes.get_errno()
+            raise OSError(e, os.strerror(e))
+        return r
+
+    def fd(self, cmd, attr):
+        self.fds.append(self.call(cmd, attr))
+        return self.fds[-1]
+
+    def map(self, kind, key, value, entries, name):
+        return self.fd(BPF_MAP_CREATE, struct.pack("<7I16s", kind, key, value, entries, 0, 0, 0, name))
+
+    def prog(self, kind, code, name, attach=0):
+        code, lic = ctypes.create_string_buffer(code, len(code)), ctypes.create_string_buffer(b"Dual MIT/GPL")
+        attr = struct.pack("<IIQQIIQII16sII", kind, len(code) // 8, ctypes.addressof(code), ctypes.addressof(lic),
+                           0, 0, 0, 0, 0, name, 0, attach)
+        return self.fd(BPF_PROG_LOAD, attr)
+
+    def read(self, fd, key, value):
+        """Every (key, value) of a map, as bytes. One that is removed meanwhile starts the walk again, so it's bounded."""
+        k, n, v = ctypes.create_string_buffer(key), ctypes.create_string_buffer(key), ctypes.create_string_buffer(value)
+        out, at = {}, 0
+        for _ in range(2 * MAP_FULL):
+            try:
+                self.call(BPF_MAP_NEXT, struct.pack("<IIQQ", fd, 0, at, ctypes.addressof(n)))
+            except FileNotFoundError:
+                break
+            ctypes.memmove(k, n, key)
+            at = ctypes.addressof(k)
+            try:
+                self.call(BPF_MAP_LOOKUP, struct.pack("<IIQQQ", fd, 0, at, ctypes.addressof(v), 0))
+                out[k.raw] = v.raw
+            except FileNotFoundError:
+                pass
+        return out
+
+    def drop(self, fd, key):
+        k = ctypes.create_string_buffer(key, len(key))
+        try:
+            self.call(BPF_MAP_DELETE, struct.pack("<IIQQQ", fd, 0, ctypes.addressof(k), 0, 0))
+        except OSError:
+            pass
+
+    def cost(self):
+        """{"runs", "ns"}: how often the programs ran and how long; 0 unless `sysctl kernel.bpf_stats_enabled` is 1."""
+        t = {"runs": 0, "ns": 0}
+        for fd in self.progs:
+            for line in (rd("/proc/self/fdinfo/%d" % fd) or "").splitlines():
+                k, _, v = line.partition(":")
+                if k in ("run_cnt", "run_time_ns"):
+                    t["runs" if k == "run_cnt" else "ns"] += int(v)
+        return t
+
+    def close(self):
+        for fd in reversed(self.fds):
+            os.close(fd)
+        self.fds = []
+
+
+class AppNet(Bpf):
+    """Bytes per app and interface since it was started: {(cgroup id, interface, 0 = in, 1 = out): bytes}"""
+    KEY, VALUE = "<QII", "<QQ"
+
+    def __init__(self):
+        super().__init__()
+        self.map_fd = self.map(MAP_HASH, 16, 16, MAP_FULL, b"omb_net")
+        root = os.open("/sys/fs/cgroup", os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            self.progs = [self.prog(PROG_CGROUP_SKB, net_prog(self.map_fd, d), b"omb_net", d) for d in (0, 1)]
+            for d, fd in enumerate(self.progs):
+                self.fd(BPF_LINK_CREATE, struct.pack("<IIII", fd, root, d, 0))
+        finally:
+            os.close(root)
+
+    def counts(self):
+        return {struct.unpack(self.KEY, k): struct.unpack(self.VALUE, v)[0] for k, v in self.read(self.map_fd, 16, 16).items()}
+
+    def forget(self, key):
+        self.drop(self.map_fd, struct.pack(self.KEY, *key))
+
+
+class AppWakes(Bpf):
+    """How often each app took a core out of idle since it was started: {(cgroup id,): times}"""
+
+    def __init__(self):
+        super().__init__()
+        flag = self.map(MAP_PERCPU_ARRAY, 4, 8, 1, b"omb_idle")
+        self.map_fd = self.map(MAP_HASH, 8, 8, MAP_FULL, b"omb_wake")
+        self.progs = [self.prog(PROG_RAW_TRACEPOINT, wake_prog(flag, self.map_fd), b"omb_wake")]
+        name = ctypes.create_string_buffer(b"sched_switch")
+        self.fd(BPF_RAW_TRACEPOINT_OPEN, struct.pack("<QII", ctypes.addressof(name), self.progs[0], 0))
+
+    def counts(self):
+        return {struct.unpack("<Q", k): struct.unpack("<Q", v)[0] for k, v in self.read(self.map_fd, 8, 8).items()}
+
+    def forget(self, key):
+        self.drop(self.map_fd, struct.pack("<Q", *key))
+
+
+class PerApp:
+    """Keeps the two counters running as the settings say, and turns counts per cgroup into use per app."""
+    KINDS = (("PER_APP_NETWORK", AppNet), ("PER_APP_WAKEUPS", AppWakes))
+
+    def __init__(self, c, src, kinds=None):
+        self.c, self.src, self.kinds = c, src, kinds or self.KINDS
+        self.on, self.last, self.failed, self.names = {}, {}, {}, {}
+
+    def switch(self):
+        """Start what is on, stop what is off. One that can't run (another kernel, no root) is left out and said once."""
+        for key, cls in self.kinds:
+            if not turned_on(self.c, key):
+                self.failed.pop(key, None)
+                if key in self.on:
+                    self.on.pop(key).close()
+                    self.last.pop(key, None)
+            elif key not in self.on and key not in self.failed:
+                new = None
+                try:
+                    new = cls.__new__(cls)
+                    new.fds = []
+                    new.__init__()
+                    self.last[key], self.on[key] = new.counts(), new
+                except (OSError, AttributeError, ValueError) as e:
+                    self.failed[key] = str(e)
+                    print("omamobile-battery: %s is on, but can't run here: %s" % (key, e), file=sys.stderr)
+                    if new is not None:
+                        for fd in getattr(new, "fds", []):
+                            os.close(fd)
+
+    def delta(self, key, ids):
+        """{counter key: growth}; cgroups that are gone are read a last time and removed."""
+        if key not in self.on:
+            return {}
+        try:
+            now = self.on[key].counts()
+        except OSError as e:
+            print("omamobile-battery: %s: %s" % (key, e), file=sys.stderr)
+            return {}
+        last, out = self.last[key], {}
+        for k, v in now.items():
+            d = v - last.get(k, 0)
+            if d > 0:
+                out[k] = d
+            elif k[0] not in ids:                    # quiet since the last reading, and gone
+                self.on[key].forget(k)
+        self.last[key] = {k: v for k, v in now.items() if k in out or k[0] in ids}
+        return out
+
+    def label(self, cg_id, labeler):
+        path = self.names.get(cg_id)
+        if path is None:
+            return "system", "(ended)"
+        if path in labeler.cg_web:
+            return "app", labeler.cg_web[path]
+        return label_cgroup(path)
+
+    def interval(self, w, ids, labeler, screen, radio):
+        """Adds what was counted since the last call to window w. ids: cgroup id -> path, now. radio: what the
+        traffic took in this time (mA x s), Wi-Fi and mobile; it's shared out by bytes."""
+        self.names.update(ids)
+        net = self.delta("PER_APP_NETWORK", ids)
+        if net:
+            kinds, way_out = interfaces(self.src)
+            got = {}
+            for (cg_id, ifindex, out), n in net.items():
+                kind, lab = self.label(cg_id, labeler)
+                # an app in a container has interfaces of its own: its packets leave by the phone's way out
+                i = way_out if in_container(self.names.get(cg_id, "")) else kinds.get(ifindex, 2)
+                e = got.setdefault(lab, [kind] + [0] * 6)
+                e[1 + 2 * i + out] += n
+            sums = [sum(e[1 + 2 * i] + e[2 + 2 * i] for e in got.values()) for i in (0, 1)]
+            for lab, e in got.items():
+                t = w["net"].setdefault(lab, [e[0]] + [0] * 6)
+                for i in range(1, 7):
+                    t[i] += e[i]
+                mas = sum(m * (e[1 + 2 * i] + e[2 + 2 * i]) / sums[i] for i, m in (
+                    (0, radio.get("wifi", 0)), (1, radio.get("cell", 0))) if sums[i])
+                if mas > 0:
+                    w["apps"].setdefault(lab, [e[0], 0.0, 0.0, 0.0, 0.0])[3] += mas / 3600.0
+        for (cg_id,), n in self.delta("PER_APP_WAKEUPS", ids).items():
+            kind, lab = self.label(cg_id, labeler)
+            e = w["cpuwake"].setdefault(lab, [kind, 0, 0])
+            e[1] += n
+            e[2] += 0 if screen else n
+        for cg_id in [i for i in self.names if i not in ids]:
+            if not any(cg_id == k[0] for last in self.last.values() for k in last):
+                del self.names[cg_id]
+
+    def state(self):
+        """For `status`: on, off, or why not; and what the kernel spent on it."""
+        out = {}
+        for key, _cls in self.kinds:
+            if key in self.on:
+                out[key] = dict({"state": "on"}, **self.on[key].cost())
+            else:
+                out[key] = {"state": self.failed.get(key, "off")}
+        return out
+
+    def close(self):
+        for x in self.on.values():
+            x.close()
+        self.on, self.last = {}, {}
+
+
+def in_container(cg):
+    return "waydroid" in cg or cg.startswith("/lxc")
+
+
+def interfaces(src):
+    """({interface number: 0 = Wi-Fi, 1 = mobile, 2 = other (VPN, cable)}, the kind the default route takes)"""
+    kinds, names = {}, {}
+    for d in glob.glob(P("/sys/class/net/*")):
+        n = os.path.basename(d)
+        i = rdi(d + "/ifindex")
+        if i is not None:
+            kinds[i] = names[n] = 0 if any(fnmatch.fnmatch(n, x) for x in src.c["WIFI_IFACES"].split()) else 1 if any(
+                fnmatch.fnmatch(n, x) for x in src.c["CELL_IFACES"].split()) else 2
+    best = None
+    for line in (rd(P("/proc/net/route")) or "").splitlines()[1:]:
+        f = line.split()
+        if len(f) > 7 and f[1] == f[7] == "00000000" and int(f[3], 16) & 1:
+            best = min(best or (1 << 40, ""), (int(f[6]), f[0]))
+    if best is None:
+        for line in (rd(P("/proc/net/ipv6_route")) or "").splitlines():
+            f = line.split()
+            if len(f) > 9 and f[0] == "0" * 32 and f[1] == "00" and f[9] != "lo":
+                best = min(best or (1 << 40, ""), (int(f[5], 16), f[9]))
+    return kinds, names.get(best[1], 2) if best else 2
+
+
 # ---------------------------------------------------------------- interval accounting
 
 def new_window(t):
@@ -912,7 +1260,7 @@ def new_window(t):
             "scr": {"on_s": 0.0, "off_s": 0.0, "on_mAh": 0.0, "off_mAh": 0.0, "on_drop": 0, "off_drop": 0,
                     "bright_s": 0.0},
             "meas": {"int_mAh": 0.0, "cc_mAh": None, "cap_drop": 0},
-            "comp": {}, "comp_s": {}, "apps": {}, "wake": {}, "susp": {}, "events": [], "self_cpu_s": 0.0,
+            "comp": {}, "comp_s": {}, "apps": {}, "net": {}, "cpuwake": {}, "wake": {}, "susp": {}, "events": [], "self_cpu_s": 0.0,
             "dis_s": 0.0, "chg_s": 0.0, "chg_mAh": 0.0, "trk": []}
 
 
@@ -995,6 +1343,7 @@ class Accountant:
         self.gpu = GpuClients()
         self.c = src.c
         self.dir = Direction()
+        self.radio = {}
         self.cluster_of_cpu = {}
         self.policy_cluster = []
         clusters = prof.clusters
@@ -1166,6 +1515,7 @@ class Accountant:
         w["scr"]["bright_s"] += on_s * bright
 
         # radios
+        self.radio = {}                              # mA x s of the traffic, shared out by PerApp
         for key, tail, bps, on_key, act_key, on_flag in (
                 ("wifi", "WIFI_TAIL_S", "WIFI_BYTES_PER_S", "wifi.on", "wifi.active", None),
                 ("cell", "CELL_TAIL_S", "CELL_BYTES_PER_S", "radio.on", "radio.active", "modem_on")):
@@ -1181,6 +1531,7 @@ class Accountant:
                 on_ma = prof.get(on_key)
             mas[key] = (dt * on_ma if up else 0.0) + active * prof.get(act_key)
             act[key] = active
+            self.radio[key] = active * prof.get(act_key)
         bt = a.get("bt_on") and b.get("bt_on")
         mas["bt"] = dt * prof.get("bluetooth.on") if bt else 0.0
         act["bt"] = dt if bt else 0.0
@@ -1271,6 +1622,19 @@ def suspend_stats():
     return out
 
 
+def top_of(d, size, small, least, most):
+    """The largest `most` entries of {label: [kind, numbers ...]} of at least `least`; the rest added up as (other)."""
+    out, rest = {}, None
+    for i, (k, v) in enumerate(sorted(d.items(), key=lambda kv: (kv[0] == "(other)", -size(kv[1])))):
+        if k != "(other)" and i < most and size(v) >= least:
+            out[k] = small(v)
+        else:
+            rest = ["other"] + ([x + y for x, y in zip(rest[1:], v[1:], strict=True)] if rest else v[1:])
+    if rest and any(small(rest)[1:]):
+        out["(other)"] = small(rest)
+    return out
+
+
 def compact(w, c):
     """Trim a window for storage: round, keep top apps and wakeups."""
     r = dict(w)
@@ -1289,6 +1653,10 @@ def compact(w, c):
         o = [sum(v[i] for _k, v in apps[n:]) for i in (1, 2, 3, 4)]
         keep["(other)"] = ["other", round(o[0], 2), round(o[1], 3), round(o[2], 4), round(o[3], 1)]
     r["apps"] = keep
+    # bytes as whole kB; the small rest together, so a row stays small
+    most = min(20, int(c["APPS_PER_ROLLUP"]))
+    r["net"] = top_of(w["net"], lambda v: sum(v[1:]), lambda v: [v[0]] + [round(x / 1000) for x in v[1:]], 2000, most)
+    r["cpuwake"] = top_of(w["cpuwake"], lambda v: v[1], list, 10, most)
     wk = sorted(w["wake"].items(), key=lambda kv: (-kv[1][0], -kv[1][2]))
     r["wake"] = {k: v for k, v in wk[: int(c["WAKEUPS_PER_ROLLUP"])] if any(v)}
     return r
@@ -1818,6 +2186,7 @@ class Daemon:
         self.src = Sources(c)
         self.acc = Accountant(self.prof, self.src)
         self.acc.dir = Direction(os.path.join(c["STATE_DIR"], "current-sign"))
+        self.per_app = PerApp(c, self.src)
         self.charge = ChargeLog(c)
         self.tuned = load_tuning(c, self.src, self.prof.capacity())
         self.pace = []                           # the last hours, for the estimate
@@ -1866,7 +2235,7 @@ class Daemon:
             os.makedirs(rd_, exist_ok=True)
             live = {"window": compact(w, self.c), "pid": os.getpid(), "version": VERSION,
                     "profile": {"name": self.prof.name, "path": self.prof_path, "how": self.prof_how},
-                    "updated": int(snap["wall"]), "boot": self.boot_id,
+                    "per_app": self.per_app.state(), "updated": int(snap["wall"]), "boot": self.boot_id,
                     "self_cpu_total_s": round(sum(os.times()[:2]), 2),
                     "uptime_mono_s": round(snap["mono"], 1), "started_mono_s": round(self.started, 1)}
             tmp = os.path.join(rd_, ".current.json.tmp")
@@ -1890,7 +2259,8 @@ class Daemon:
             if now == self.conf_stamp:
                 return
             new = conf()
-            self.c.update((k, new[k]) for k in RANGES)
+            self.c.update((k, new[k]) for k in (*RANGES, *SWITCHES))
+            self.per_app.switch()
             self.tuned = load_tuning(self.c, self.src, self.prof.capacity())
         self.conf_stamp = now
         for why in odd_settings(self.c):
@@ -1916,6 +2286,7 @@ class Daemon:
         if self.prof_path is None:
             print("omamobile-battery: no power profile found; energy estimates are 0", file=sys.stderr)
         self.reload(first=True)
+        self.per_app.switch()
         n = 0
         while True:
             on = prev.get("screen")
@@ -1930,6 +2301,7 @@ class Daemon:
             self.acc.gpu.discover(live)
             gcur = self.acc.gpu.read()
             self.acc.interval(prev, cur, w, gprev, gcur)
+            self.per_app.interval(w, cur["cg_ids"], self.acc.labeler, prev.get("screen"), self.acc.radio)
             # The clock was set (it is wrong after a flat battery until the network corrects it): move the window along.
             jump = (cur["wall"] - prev["wall"]) - (cur["boot"] - prev["boot"])
             if abs(jump) > 5:
@@ -2383,6 +2755,13 @@ def merge(rows):
             e = tot["apps"].setdefault(k, [v[0], 0.0, 0.0, 0.0, 0.0])
             for i in range(1, min(len(v), len(e))):
                 e[i] += v[i]
+        for name, size, unit in (("net", 7, 1000), ("cpuwake", 3, 1)):      # a window counts bytes, what is stored has kB
+            for k, v in r.get(name, {}).items():
+                if len(v) != size:
+                    continue
+                e = tot[name].setdefault(k, [v[0]] + [0] * (size - 1))
+                for i in range(1, size):
+                    e[i] += v[i] * unit
         for k, v in r.get("wake", {}).items():
             e = tot["wake"].setdefault(k, [0, 0, 0, 0])
             for i in range(4):
@@ -2478,6 +2857,10 @@ def report(c, hours=None, since=None, top=10):
     apps = [{"id": k, "label": k, "kind": v[0], "mAh": round(v[3], 2), "pct": round(100.0 * v[3] / base, 1) if base else 0.0,
              "cpu_s": round(v[1], 1), "gpu_s": round(v[2], 1)}
             for k, v in sorted(tot["apps"].items(), key=lambda kv: -kv[1][3])][:top]
+    net = [dict({"id": k, "kind": v[0]}, **{n: round(x / 1000) for n, x in zip(NET_FIELDS, v[1:], strict=True)})
+           for k, v in sorted(tot["net"].items(), key=lambda kv: -sum(kv[1][1:]))][:top]
+    cpuwake = [{"id": k, "kind": v[0], "times": v[1], "screen_off": v[2]}
+               for k, v in sorted(tot["cpuwake"].items(), key=lambda kv: (-kv[1][2], -kv[1][1]))][:top]
     wakes = [{"name": k, "wakeups": v[0], "activations": v[1], "active_s": round(v[2] / 1000.0, 1),
               "prevent_suspend_s": round(v[3] / 1000.0, 1)}
              for k, v in sorted(tot["wake"].items(), key=lambda kv: (-kv[1][0], -kv[1][2]))][:top]
@@ -2502,7 +2885,7 @@ def report(c, hours=None, since=None, top=10):
             "screen_on_s": round(sc.get("on_s", 0)), "screen_off_s": round(sc.get("off_s", 0)),
             "awake_s": round(tot["awake_s"]), "suspended_s": round(tot["susp_s"]), "plugged_s": round(tot["plug_s"]),
             "avg_brightness": round(sc.get("bright_s", 0) / sc["on_s"], 2) if sc.get("on_s") else None},
-        "components": comps, "apps": apps, "wakeups": wakes,
+        "components": comps, "apps": apps, "network": net, "cpu_wakeups": cpuwake, "wakeups": wakes,
         "suspend": tot["susp"], "events": sessions,
         "profile": {"name": prof.name, "path": ppath, "how": how},
         "collector": {"self_cpu_s": round(tot["self_cpu_s"], 2),
@@ -2602,7 +2985,7 @@ def bands(rows):
     return out
 
 
-def timeline(c, hours=24.0, bucket=0, before=0.0, top=40):
+def timeline(c, hours=24.0, bucket=0, before=0.0, top=40, use=False):
     """What the battery page draws. `bucket` merges rollups into steps of that many seconds (0 = as recorded).
     `before` adds that many hours in front with totals only, for a comparison."""
     prof, _ppath, _how = load_profile(c)
@@ -2637,7 +3020,8 @@ def timeline(c, hours=24.0, bucket=0, before=0.0, top=40):
         else:
             groups.append((key, [r]))
     parts, apps, wakes = [], [], []
-    pi, ai, wi = {}, {}, {}
+    users = []                                       # those in "n" and "c", charging or not
+    pi, ai, wi, ui = {}, {}, {}, {}
 
     def idx(table, index, key, row):
         if key not in index:
@@ -2688,6 +3072,16 @@ def timeline(c, hours=24.0, bucket=0, before=0.0, top=40):
         wl = [[idx(wakes, wi, k, k), v[0], v[1], v[2]] for k, v in m["wake"].items() if v[0] or v[2] >= 1000]
         if wl:
             b["w"] = wl
+        if not use:
+            out.append(b)
+            continue
+        # per app: [app, kB over Wi-Fi, mobile, other]; [app, times it took the processor out of idle, with the screen off]
+        nl = [[idx(users, ui, k, [k, v[0]])] + [round((v[i] + v[i + 1]) / 1000) for i in (1, 3, 5)] for k, v in m["net"].items()]
+        if nl:
+            b["n"] = nl
+        cl = [[idx(users, ui, k, [k, v[0]]), v[1], v[2]] for k, v in m["cpuwake"].items()]
+        if cl:
+            b["c"] = cl
         out.append(b)
     prev = []
     for r in old:
@@ -2700,7 +3094,7 @@ def timeline(c, hours=24.0, bucket=0, before=0.0, top=40):
             "capacity_mAh": prof.capacity(), "now": now,
             "running": bool(live and os.path.exists(P("/proc/%s" % live.get("pid")))),
             "level": [x for x in lv if x[0] >= start - 3600], "bands": bands(rows), "events": evs,
-            "parts": parts, "apps": apps, "wakes": wakes, "buckets": out, "before": prev}
+            "parts": parts, "apps": apps, "wakes": wakes, "users": users, "buckets": out, "before": prev}
 
 
 # ---------------------------------------------------------------- text output
@@ -2756,6 +3150,18 @@ def print_report(r, parts=("head", "components", "apps", "wakeups")):
         for a in r["apps"]:
             print("  %-38s %7.1f mAh %5.1f%%  cpu %7.1fs  gpu %6.1fs  [%s]" % (
                 a["label"][:38], a["mAh"], a["pct"], a["cpu_s"], a["gpu_s"], a["kind"]))
+    if "network" in parts:
+        if r["network"]:
+            print("\nnetwork per app (MB in / out; other = through a VPN or the cable):")
+        for a in r["network"]:
+            print("  %-32s Wi-Fi %8.1f /%7.1f   mobile %8.1f /%7.1f   other %7.1f /%7.1f" % (
+                (a["id"][:32],) + tuple(a[k] / 1000 for k in NET_FIELDS)))
+    if "wakeups" in parts and r["cpu_wakeups"]:
+        off_h = max(r["drain"]["screen_off_s"] - r["drain"]["suspended_s"], 0) / 3600.0
+        print("\nwho took the processor out of idle (screen off: times%s; all: times):" % (", per minute awake" if off_h > 0.05 else ""))
+        for a in r["cpu_wakeups"]:
+            rate = " %8.1f" % (a["screen_off"] / off_h / 60) if off_h > 0.05 else ""
+            print("  %-40s %9d%s %10d" % (a["id"][:40], a["screen_off"], rate, a["times"]))
     if "wakeups" in parts:
         print("\nwakeup sources (kernel wakelocks):")
         if r["suspend"]:
@@ -2862,6 +3268,11 @@ def cmd_status(c):
         pct = 100.0 * live["self_cpu_total_s"] / up if up > 0 else 0
         print("daemon pid %s %s; its CPU: %.2f s over %s awake = %.3f%% of one core" % (
             live["pid"], "running" if running else "NOT running", live["self_cpu_total_s"], fmt_d(up), pct))
+        for key, x in (live.get("per_app") or {}).items():
+            line = "%s: %s" % ({"PER_APP_NETWORK": "network per app", "PER_APP_WAKEUPS": "wake-ups per app"}.get(key, key), x["state"])
+            if x.get("ns"):                          # only with kernel.bpf_stats_enabled=1
+                line += "; in the kernel %.0f ns each, %d times" % (x["ns"] / x["runs"], x["runs"])
+            print(line)
     else:
         print("daemon: no live state in %s (service not running?)" % c["RUN_DIR"])
     return 0
@@ -2941,10 +3352,12 @@ def cmd_profile(c, args):
 def cmd_config(c, args):
     """config get | config set NAME VALUE | config reset NAME: the settings with a range, for the Settings app."""
     names = {v[0]: k for k, v in RANGES.items()}
-    user = {k: v for k, v in read_conf(USER_CONF_PATH).items() if k in RANGES}
+    switches = {v: k for k, v in SWITCHES.items()}
+    user = {k: v for k, v in read_conf(USER_CONF_PATH).items() if k in RANGES or k in SWITCHES}
     if args == ["get"] or not args:
         print(json.dumps(dict({"available": True}, **{n: setting(c, k) for n, k in names.items()},
-                              changed=[n for n, k in names.items() if k in user],
+                              **{n: turned_on(c, k) for n, k in switches.items()},
+                              changed=[n for n, k in {**names, **switches}.items() if k in user],
                               range={n: [RANGES[k][1], int(DEFAULTS[k]), RANGES[k][2]] for n, k in names.items()}), separators=(",", ":")))
         return 0
     if len(args) == 3 and args[0] == "set" and args[1] in names:
@@ -2958,10 +3371,19 @@ def cmd_config(c, args):
             user.pop(k, None)
         else:
             user[k] = str(int(args[2]))
-    elif len(args) == 2 and args[0] == "reset" and args[1] in names:
-        user.pop(names[args[1]], None)
+    elif len(args) == 3 and args[0] == "set" and args[1] in switches:
+        k = switches[args[1]]
+        if args[2] not in ("on", "off"):
+            print("%s takes on or off" % args[1], file=sys.stderr)
+            return 2
+        if (args[2] == "on") == turned_on(dict(DEFAULTS, **read_conf(CONF_PATH)), k):
+            user.pop(k, None)
+        else:
+            user[k] = args[2]
+    elif len(args) == 2 and args[0] == "reset" and args[1] in {**names, **switches}:
+        user.pop({**names, **switches}[args[1]], None)
     else:
-        print("usage: omamobile-battery config get | set NAME VALUE | reset NAME (%s)" % ", ".join(names), file=sys.stderr)
+        print("usage: omamobile-battery config get | set NAME VALUE | reset NAME (%s)" % ", ".join({**names, **switches}), file=sys.stderr)
         return 2
     try:
         if user:
@@ -3020,7 +3442,7 @@ def main(argv):
         elif a == "--json":
             js = True
             i += 1
-        elif a == "--force":
+        elif a in ("--force", "--use"):
             i += 1
         else:
             print(__doc__)
@@ -3047,7 +3469,7 @@ def main(argv):
             (print_charges if cmd == "charges" else print_accuracy)(d)
         return 0
     if cmd == "timeline":
-        print(json.dumps(timeline(c, hours or 24.0, bucket, before), separators=(",", ":")))
+        print(json.dumps(timeline(c, hours or 24.0, bucket, before, use="--use" in rest), separators=(",", ":")))
         return 0
     if cmd == "sample":
         src = Sources(c)
@@ -3059,7 +3481,7 @@ def main(argv):
         Accountant(prof, src).interval(a, b, w, {}, {})
         print(json.dumps(compact(w, c)))
         return 0
-    if cmd in ("summary", "apps", "procs", "components", "wakeups", "sessions"):
+    if cmd in ("summary", "apps", "procs", "components", "network", "wakeups", "sessions"):
         if since is None and hours is None:
             since = "full" if cmd == "summary" else None
             hours = None if since else 24.0
@@ -3067,7 +3489,7 @@ def main(argv):
         if js:
             print(json.dumps(r, indent=1))
             return 0
-        parts = {"summary": ("head", "components", "apps", "wakeups"), "apps": ("head", "apps"),
+        parts = {"summary": ("head", "components", "apps", "wakeups"), "apps": ("head", "apps"), "network": ("head", "network"),
                  "procs": ("head", "apps"), "components": ("head", "components"), "wakeups": ("head", "wakeups")}
         if cmd == "sessions":
             print_sessions(r)
