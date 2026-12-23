@@ -54,6 +54,8 @@ def daemon(c):
     """Only what write_rollup needs."""
     d = omb.Daemon.__new__(omb.Daemon)
     d.c, d.boot_id, d.prof, d.last_disk = c, "b", types.SimpleNamespace(name="p"), 0
+    d.charge = types.SimpleNamespace(done=[], rec=None)
+    d.history = types.SimpleNamespace(rollup=lambda r: None)       # the store has tests of its own
     return d
 
 

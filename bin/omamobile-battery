@@ -136,6 +136,14 @@ def setting(c, k):
     return int(c[k]) if in_range(k, c.get(k)) else int(DEFAULTS[k])
 
 
+def history_limits(c):
+    """(most, what goes when it is reached) in bytes. A typo in a raised limit: the highest one, until it is put right"""
+    most, step = (setting(c, k) for k in ("HISTORY_MAX_MB", "HISTORY_PRUNE_MB"))
+    if not in_range("HISTORY_MAX_MB", c.get("HISTORY_MAX_MB")):
+        most = RANGES["HISTORY_MAX_MB"][2]
+    return most * 1_000_000, step * 1_000_000
+
+
 def odd_settings(c):
     return ["%s=%s can't be used, taking %s: a whole number from %d to %d" % (
                 k, c.get(k), hi if k == "HISTORY_MAX_MB" else DEFAULTS[k], lo, hi)
@@ -769,7 +777,7 @@ def label_cgroup(cg):
             if x.startswith(pre):
                 x = x[len(pre):]
         x = re.sub(r"\.desktop$", "", x)
-        return "app", x or leaf
+        return "app", window_name(x or leaf)
     if leaf.endswith(".service"):
         # what follows an @ is the instance; systemd puts both addresses of a login there (sshd.socket). Only the name
         # of a desktop file is kept: wayland-wm@hyprland.desktop
@@ -788,6 +796,16 @@ def label_cgroup(cg):
 
 BROWSER = "org.chromium.Chromium"        # the label its ordinary windows have
 DESKTOP_DIRS = ("/home/*/.local/share/applications", "/usr/local/share/applications", "/usr/share/applications")
+
+
+# A web app's window of a Chromium browser is called <browser>-<site>__<path>-<profile>, whatever browser it is.
+SITE_WINDOW = re.compile(r"chrome-.*|[^.]*-.*__.*|.*-(Default|Profile[ _]?[0-9]+|Guest Profile)"
+                         r"|(chromium|brave|msedge|microsoft-edge|vivaldi|thorium|opera|helium)\b.*-.*[.].*", re.I | re.S)
+
+
+def window_name(klass):
+    """A window's class, without the address of a site"""
+    return BROWSER if SITE_WINDOW.fullmatch(klass) else klass
 
 
 class WebApps:
@@ -913,8 +931,7 @@ class Labeler:
                     klass = cl.get("class") or cl.get("initialClass")
                     if not pid or not klass:
                         continue
-                    if klass.startswith("chrome-"):      # it names the site
-                        klass = BROWSER
+                    klass = window_name(klass)
                     for ln in (rd(P("/proc/%d/cgroup" % pid)) or "").splitlines():
                         if ln.startswith("0::"):
                             kind, _ = label_cgroup(ln[3:])
@@ -962,7 +979,7 @@ def in_front(labeler, procs):
             return "Android" if klass.lower() == "waydroid" else klass
         p = procs.get(pid)
         kind, name = labeler.label(pid, p[2], p[0], p[4]) if p else ("", "")
-        return name if kind == "app" else BROWSER if klass.startswith("chrome-") else klass
+        return name if kind == "app" else window_name(klass)
     return None
 
 
@@ -2307,9 +2324,17 @@ class History:
     """The same history once more as one SQLite file (lib/store.py), with what lib/modules.py measures. Whatever goes wrong here is
     logged and tried again later; the recorder and its files don't depend on it."""
 
+    MOST = 300                                   # held while the file has a fault: a day or more
+
     def __init__(self, c, labeler):
         self.c, self.labeler = c, labeler
-        self.store, self.mods, self.wait, self.fault = None, None, 0.0, ""
+        self.store, self.mods, self.wait, self.fault, self.held = None, None, 0.0, "", []
+        try:
+            self.mods = lib("modules").Modules(self.label, ROOT)
+            if ROOT:
+                self.mods.modem_manager = lambda: ""         # a test's phone has no modem of its own to ask
+        except Exception as e:
+            print("omamobile-battery: no memory, temperatures, storage, signal: %r" % e, file=sys.stderr)
 
     def guarded(self, f, *args):
         if self.fault and time.monotonic() < self.wait:
@@ -2330,10 +2355,7 @@ class History:
         store = lib("store").Store(os.path.join(self.c["STATE_DIR"], "history.db"))
         try:
             store.take_over(self.c["STATE_DIR"])
-            self.mods = self.mods or lib("modules").Modules(self.label, ROOT)
-            if ROOT:
-                self.mods.modem_manager = lambda: ""         # a test's phone has no modem of its own to ask
-            store.add_metrics([*self.mods.metrics, FRONT])
+            store.add_metrics([*(self.mods.metrics if self.mods else ()), FRONT])
         except BaseException:
             store.close()
             raise
@@ -2344,22 +2366,59 @@ class History:
         return ("app", web) if web else label_cgroup(path)
 
     def sample(self, secs, cgroups):
-        self.guarded(lambda: self.mods.sample(secs, cgroups))
+        try:
+            if self.mods:
+                self.mods.sample(secs, cgroups)
+        except Exception as e:
+            print("omamobile-battery: modules stopped after a fault: %r" % e, file=sys.stderr)
+            self.mods = None
+
+    def hold(self, what, *args):
+        """To the store, oldest first; what it doesn't take now waits in memory for the next time."""
+        self.held = [*self.held, (what, args)][-self.MOST:]
+        self.guarded(self.put_held)
+
+    def put_held(self):
+        find = {"rollup": "SELECT 1 FROM span WHERE step=0 AND t0=? AND t1=?", "prediction": "SELECT 1 FROM prediction WHERE t>=? AND t<=?"}
+        while self.held:
+            what, args = self.held[0]
+            r, late = args[0], len(self.held) > 1 or self.fault
+            # one that waited can be there already: the files were taken over meanwhile
+            if not (late and what in find and self.store.db.execute(find[what], (int(r["t0"]), int(r["t1"]))).fetchone()):
+                try:
+                    getattr(self.store, what)(*args)
+                except (KeyError, TypeError, ValueError, AttributeError) as e:         # the row, not the file: it would block all others
+                    print("omamobile-battery: history.db: a %s left out: %r" % (what, e), file=sys.stderr)
+            self.held.pop(0)
 
     def rollup(self, rec):
-        def put():
-            more = self.mods.values() + [[FRONT[1], "app", k, v] for k, v in rec["front"].items()]
-            self.store.rollup(dict(rec, more=more))
-            self.mods.clear()
-            if self.store.due():
-                self.store.thin(*(setting(self.c, k) * 1_000_000 for k in ("HISTORY_MAX_MB", "HISTORY_PRUNE_MB")))
-        self.guarded(put)
+        more = [[FRONT[1], "app", k, v] for k, v in rec["front"].items()]
+        try:
+            if self.mods:
+                more += self.mods.values()
+                self.mods.clear()
+        except Exception as e:
+            print("omamobile-battery: modules stopped after a fault: %r" % e, file=sys.stderr)
+            self.mods = None
+        self.hold("rollup", dict(rec, more=more))
+        self.guarded(self.care)
+
+    def care(self):
+        if self.store.due():
+            self.store.thin(*history_limits(self.c))
+        try:
+            lib("history").keep_days(self.store.db, clocks()[0], self.store.write)
+        except Exception as e:                   # only for speed: without them the page adds up itself
+            print("omamobile-battery: the days' sums: %r" % e, file=sys.stderr)
 
     def charge(self, rec, running):
-        self.guarded(lambda: self.store.charge(rec, running))
+        if running:                              # written again with the next rollup anyway
+            self.guarded(lambda: self.store.charge(rec, True))
+        else:
+            self.hold("charge", rec, False)
 
     def prediction(self, rec):
-        self.guarded(lambda: self.store.prediction(rec))
+        self.hold("prediction", rec)
 
     def close(self):
         if self.store:
@@ -2432,7 +2491,9 @@ class Daemon:
         rd_ = self.c["RUN_DIR"]
         try:
             os.makedirs(rd_, exist_ok=True)
-            live = {"window": compact(w, self.c), "history": self.history.fault or "ok", "pid": os.getpid(), "version": VERSION,
+            live = {"window": compact(w, self.c), "version": VERSION,
+                    "history": self.history.fault or ("ok" if self.history.store else "not open"),
+                    "capacity_mAh": self.prof.capacity(), "state_dir": self.c["STATE_DIR"], "pid": os.getpid(),
                     "profile": {"name": self.prof.name, "path": self.prof_path, "how": self.prof_how},
                     "per_app": self.per_app.state(), "updated": int(snap["wall"]), "boot": self.boot_id,
                     "self_cpu_total_s": round(sum(os.times()[:2]), 2),
@@ -2487,6 +2548,7 @@ class Daemon:
             print("omamobile-battery: no power profile found; energy estimates are 0", file=sys.stderr)
         self.reload(first=True)
         self.per_app.switch()
+        self.history.guarded(lambda: None)      # opened before the first rollup: what is in the files is taken over first
         n = 0
         while True:
             on = prev.get("screen")
@@ -2774,9 +2836,7 @@ def prune(c):
     from them."""
     names = ("history.jsonl", "days.jsonl", "rollups.jsonl", "charges.jsonl", "predictions.jsonl")
     paths = [p for p in (os.path.join(c["STATE_DIR"], n) for n in names) if os.path.exists(p)]
-    most, step = (setting(c, k) * 1_000_000 for k in ("HISTORY_MAX_MB", "HISTORY_PRUNE_MB"))
-    if not in_range("HISTORY_MAX_MB", c.get("HISTORY_MAX_MB")):
-        most = RANGES["HISTORY_MAX_MB"][2] * 1_000_000        # a typo in a raised limit: keep what is there until it's put right
+    most, step = history_limits(c)
     over = sum(os.path.getsize(p) for p in paths) - most
     if over < 0:
         return
@@ -3637,6 +3697,44 @@ def cmd_config(c, args):
     return 0
 
 
+def history_files(c):
+    """Everything recorded, in this order: a database without its -wal is a whole one, a -wal without its database isn't. What was
+    learned from it (tuning.json, the gauge's direction) are a few numbers about the battery, and stays."""
+    names = ("history.db-wal", "history.db-shm", "history.db", "rollups.jsonl*", "history.jsonl*", "days.jsonl*", "charges.jsonl*",
+             "charge-now.json*", "predictions.jsonl*", "moving.json*", "tuning.jsonl*")
+    return [p for n in names for p in sorted(glob.glob(os.path.join(glob.escape(c["STATE_DIR"]), n)))]
+
+
+def cmd_delete(c, args):
+    """history delete --yes: all of it on this phone. The recorder is stopped meanwhile, or it would write its window again."""
+    if args != ["--yes"]:
+        print("usage: omamobile-battery history delete --yes     deletes everything recorded on this phone, for good", file=sys.stderr)
+        return 2
+    import subprocess
+    unit, rc = "omamobile-battery-stats.service", 0
+    here = not ROOT and "OMB_STATE_DIR" not in os.environ        # not in a test
+    was = here and subprocess.run(["systemctl", "is-active", "--quiet", unit]).returncode == 0
+    if was and subprocess.run(["systemctl", "stop", unit]).returncode:
+        print("the recorder didn't stop; nothing was deleted", file=sys.stderr)
+        return 1
+    try:
+        for p in [*history_files(c), os.path.join(c["RUN_DIR"], "current.json")]:
+            try:
+                os.unlink(p)
+            except FileNotFoundError:
+                pass
+            except OSError as e:
+                print("not deleted: %s" % e, file=sys.stderr)
+                rc = 1
+    finally:
+        if was and subprocess.run(["systemctl", "start", unit]).returncode:
+            print("the recorder didn't start again; it starts with the phone", file=sys.stderr)
+            rc = 1
+    if not rc:
+        print("the history on this phone is deleted")
+    return rc
+
+
 def cmd_flush(c):
     try:
         with open(os.path.join(c["RUN_DIR"], "current.json")) as f:
@@ -3659,6 +3757,8 @@ def main(argv):
         return cmd_tune(c, rest)
     if cmd == "config":
         return cmd_config(c, rest)
+    if cmd == "history" and rest[:1] == ["delete"]:
+        return cmd_delete(c, rest[1:])
     if cmd == "history":                         # what the History page shows
         rng = rest[0] if rest and rest[0] in ("day", "week", "month") else "day"
         print(json.dumps(history_page(c, rng), separators=(",", ":")))

@@ -60,6 +60,7 @@ omamobile-battery timeline [-H 24] [--bucket 3600] [--before 24] [--use]   JSON 
 omamobile-battery status                daemon, profile, measured overhead
 omamobile-battery accuracy              what it said about time left and time to full, and what happened
 omamobile-battery history day           screen time, battery and data by hour and app, as JSON (or week, month: by day)
+sudo omamobile-battery history delete --yes   delete everything recorded on this phone, for good
 omamobile-battery tune --dry-run        what it would learn from the history now, with the error before and after
 sudo omamobile-battery tune [--reset]   learn now; --reset: the package's values again, learning starts anew
 omamobile-battery profile               profile in use and where it came from

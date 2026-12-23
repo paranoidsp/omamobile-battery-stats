@@ -27,6 +27,12 @@ class Front(unittest.TestCase):
                 self.assertNotIn("secret.example", self.front(browser + "-secret.example__-Default", "session"))
 
 
+    def test_ordinary_windows_keep_their_names(self):
+        for klass in ("org.chromium.Chromium", "brave-browser", "vivaldi-stable", "google-chrome", "org.gnome.Maps", "foot", "omamobile-settings", "waydroid.org.fdroid.fdroid"):
+            with self.subTest(klass):
+                self.assertEqual(self.front(klass, "session"), klass)
+
+
 class Limits(unittest.TestCase):
     def test_a_typo_in_a_raised_limit_deletes_nothing(self):
         """as thin() does for the files: the highest limit until it is put right"""

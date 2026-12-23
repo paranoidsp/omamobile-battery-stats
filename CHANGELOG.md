@@ -9,6 +9,8 @@ final `-1`). Features raise the middle number, fixes the last.
 - Also kept from now on: memory per app, temperatures, storage, mobile signal.
 - `omamobile-battery history day|week|month`: all of it by hour or by day, for the History tab in the system monitor.
 - The history is also written to a database, `history.db`, which starts with everything recorded so far. The files stay as they are for now; the database has the same size limit, on its own.
+- `omamobile-battery history delete --yes` deletes all of it on this phone; Settings > Power & Battery has a row for it that asks first. What was learned about the battery stays.
+- A web app's window counts as the browser in Brave, Edge, Vivaldi and other browsers too, never by its address.
 
 ## 0.4.1 (unreleased)
 
