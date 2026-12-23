@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 """Made-up battery history, for tests and for screenshots of the battery page. No real phone's data is in here.
 
-  synth.py STATE_DIR [--days 15] [--end EPOCH] [--ends discharging|charging] [--net]
+  synth.py STATE_DIR [--days 15] [--end EPOCH] [--ends discharging|charging] [--net] [--store]
 
 Writes STATE_DIR/rollups.jsonl as the daemon would: nights on the charger or asleep, a commute, bursts of use, a
 long call, a top-up in the afternoon. The same arguments always give the same file. Prints the last level."""
@@ -41,6 +41,7 @@ def day_plan(rng, dow):
 
 def main(argv):
     out, days, end, ends, net = argv[0], 15, 1_790_000_000, "discharging", "--net" in argv
+    store = "--store" in argv
     if "--days" in argv:
         days = int(argv[argv.index("--days") + 1])
     if "--end" in argv:
@@ -124,6 +125,16 @@ def main(argv):
                     n = int(often * (awake - on) * rng.uniform(.5, 1.5))
                     if n:
                         r["cpuwake"][k] = [r["apps"][k][0], n + int(often * 3 * on), n]
+            if store:                        # what only the store keeps: time in front, memory, temperatures, storage, signal
+                use_ = {k: v for k, v in r["apps"].items() if v[0] == "app"}
+                sum_ = sum(v[3] for v in use_.values()) or 1
+                r["front"] = {k: round(on * .85 * v[3] / sum_) for k, v in use_.items() if on * v[3] / sum_ > 20}
+                hot = 31 + 9 * on / dt + (4 if plug else 0)
+                r["more"] = [["mem.app", "app", k, 60 + 14 * i] for i, k in enumerate(use_)] + [
+                    ["mem.app_max", "app", k, 90 + 25 * i] for i, k in enumerate(use_)] + [
+                    ["temp.max", "part", "Battery", round(hot, 1)], ["temp.max", "part", "Processor", round(hot + 6 + 12 * on / dt, 1)],
+                    ["disk.written", "", "", round(8 + on * .09, 1)], ["disk.free", "", "", 61200 - round((t - midnight) / 3000)],
+                    ["signal.mobile", "", "", 40 + rng.randint(0, 35)]]
             r["wake"] = {n: [rng.randint(0, k), rng.randint(k, 9), rng.randint(0, 9000 * k), 0] for n, k in WAKES} if susp else {}
             r["susp"] = {"success": max(1, int(susp // 240)) if susp else 0, "fail": rng.randint(0, 9) // 9}
             r["boot"], r["profile"] = "5eed5eed", "made-up phone"
@@ -133,6 +144,17 @@ def main(argv):
     with open(os.path.join(out, "rollups.jsonl"), "w") as f:
         for r in rows:
             f.write(json.dumps(r, separators=(",", ":")) + "\n")
+    if store:
+        sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../lib"))
+        import modules
+        import store as st
+        s = st.Store(os.path.join(out, "history.db"))
+        s.add_metrics([*modules.Modules.metrics, ("screen", "app.screen_s", "s", "sum", (7, -1, -1))])
+        for r in rows:
+            s.rollup(dict(r, more=r["more"] + [["app.screen_s", "app", k, v] for k, v in r["front"].items()]))
+            if s.due():
+                s.thin()
+        s.close()
     print(int(lvl))
 
 

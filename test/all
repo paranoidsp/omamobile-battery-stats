@@ -66,6 +66,8 @@ out=$(python3 -I test/data-loss.py "$r/usr/bin/omamobile-battery") || fail "wron
 pass "wrong clock, full disk, power cut: ${out##*$'\n'}"
 out=$(python3 test/store.py 2>&1 && python3 test/store-review.py 2>&1) || fail "the store: $out"
 pass "the store: a history comes out as it went in, thinned with its sums"
+out=$(python3 test/history.py 2>&1) || fail "the History page's data: $(grep -v '^ok' <<<"$out")"
+pass "the History page's data: day, week, month, from the store and from the files"
 out=$(python3 test/modules.py 2>&1) || fail "memory, temperatures, storage, signal: $out"
 pass "memory, temperatures, storage, signal: read, added up, a broken one stops nothing"
 out=$(python3 test/settings.py) || fail "rows in Settings: $(grep '^not ok' <<<"$out")"

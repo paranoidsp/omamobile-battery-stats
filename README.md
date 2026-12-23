@@ -34,7 +34,7 @@ It is device-agnostic. Per-device power profiles live in `share/profiles/<dt-com
 
 **What is counted.** Per app: bytes in and out, apart for Wi-Fi, mobile data and "other" (VPN, cable), and how often it took a processor core out of idle, apart for the screen being off. `omamobile-battery network` and `omamobile-battery wakeups` show it.
 
-**What is not.** No contents, no addresses, no times of single packets: the kernel programs keep only sums. An app from the web is listed by its site, as `web:<site>`, like in the rest of the history; pages opened in the browser count for the browser. Of a service with an instance (`name@instance.service`) only the name is kept (and a desktop file's, as in `wayland-wm@hyprland.desktop`), because systemd can put addresses there. The recorder sends nothing anywhere; the counts lie next to the rest of the history on this phone.
+**What is not.** No contents, no addresses, no times of single packets: the kernel programs keep only sums. Pages of the web count for the browser, never by their address. Of a service with an instance (`name@instance.service`) only the name is kept (and a desktop file's, as in `wayland-wm@hyprland.desktop`), because systemd can put addresses there. The recorder sends nothing anywhere; the counts lie next to the rest of the history on this phone.
 
 - What stays inside the phone (`lo`) doesn't count.
 - Data through a VPN shows twice on purpose: as "other" for the app, and as Wi-Fi or mobile for the VPN's own service (`tailscaled`), which is what really left the phone. Only the latter uses the radio's power.
@@ -59,6 +59,7 @@ omamobile-battery <any of the above> --json
 omamobile-battery timeline [-H 24] [--bucket 3600] [--before 24] [--use]   JSON for the battery page
 omamobile-battery status                daemon, profile, measured overhead
 omamobile-battery accuracy              what it said about time left and time to full, and what happened
+omamobile-battery history day           screen time, battery and data by hour and app, as JSON (or week, month: by day)
 omamobile-battery tune --dry-run        what it would learn from the history now, with the error before and after
 sudo omamobile-battery tune [--reset]   learn now; --reset: the package's values again, learning starts anew
 omamobile-battery profile               profile in use and where it came from
@@ -171,6 +172,7 @@ Older trackers (`battery-care.service` with `mobile-os-battery`, or `omamobile-s
 /etc/omamobile/battery-stats.settings.conf               what the Settings app changed (omamobile-battery config get, set, reset)
 /var/lib/mobile-os/battery-stats/rollups.jsonl          the last 7 days in full detail (0644)
 /var/lib/mobile-os/battery-stats/history.jsonl, days.jsonl  a year by the hour, and by the day
+/var/lib/mobile-os/battery-stats/history.db               all of it once more, with what lib/modules.py measures and the time each app was in front
 /var/lib/mobile-os/battery-stats/charges.jsonl, charge-now.json  every charge, and the running one
 /var/lib/mobile-os/battery-stats/predictions.jsonl      what it said about time left and time to full
 /var/lib/mobile-os/battery-stats/tuning.json, tuning.jsonl  what it learned, and every run with its error

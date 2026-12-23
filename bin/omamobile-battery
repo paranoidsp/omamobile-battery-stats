@@ -49,7 +49,7 @@ import sys
 import time
 import zlib
 
-VERSION = "0.4.1"
+VERSION = "0.5.0"
 SCHEMA = "omamobile-battery-stats/1"
 TIMELINE_SCHEMA = "omamobile-battery-timeline/1"
 ROOT = os.environ.get("OMB_ROOT", "")
@@ -58,6 +58,18 @@ CONF_PATH = os.environ.get("OMB_CONF", "/etc/omamobile/battery-stats.conf")
 # what the Settings app changed, and only that; read after CONF_PATH, which belongs to the package
 USER_CONF_PATH = re.sub(r"\.conf$", "", CONF_PATH) + ".settings.conf"
 HZ = os.sysconf("SC_CLK_TCK")
+
+
+def lib(name):
+    """store, modules or history: from beside this program when it runs from its source, else from where they are installed"""
+    import importlib
+    here = os.path.join(os.path.dirname(os.path.realpath(__file__)), "../lib")
+    folder = here if os.path.exists(here + "/store.py") else re.sub(r"share/(?=omamobile-battery-stats$)", "lib/", SHARE)
+    if folder not in sys.path:
+        sys.path.insert(0, folder)
+        sys.dont_write_bytecode = True           # the daemon is root: no __pycache__ in /usr/lib
+    return importlib.import_module(name)
+
 
 DETAIL_DAYS = 7                                  # in full detail; what is older is kept by the hour
 
@@ -914,6 +926,46 @@ class Labeler:
 
 # ---------------------------------------------------------------- GPU per process (DRM fdinfo)
 
+def hyprctl(sock, ask):
+    import socket
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        s.settimeout(0.5)
+        s.connect(sock)
+        s.sendall(ask)
+        buf = b""
+        while chunk := s.recv(65536):
+            buf += chunk
+    finally:
+        s.close()
+    return json.loads(buf.decode(errors="replace") or "null")
+
+
+def in_front(labeler, procs):
+    """The app whose window has the focus, or None: at the lock, on the home screen, without a screen. Only its name; the
+    window's title isn't looked at."""
+    for sock in glob.glob(P("/run/user/*/hypr/*/.socket.sock")):
+        try:
+            win = hyprctl(sock, b"j/activewindow")
+            pid, klass = win.get("pid"), str(win.get("class") or win.get("initialClass") or "")
+        except (OSError, ValueError, AttributeError):
+            continue
+        if not pid or not klass:
+            continue
+        try:
+            locked = hyprctl(sock, b"j/locked")
+            if locked is True or isinstance(locked, dict) and locked.get("locked"):
+                return None
+        except (OSError, ValueError):
+            pass                                     # an older Hyprland can't say
+        if klass.lower().startswith("waydroid"):     # every Android app has a window of its own, but one process shows them all
+            return "Android" if klass.lower() == "waydroid" else klass
+        p = procs.get(pid)
+        kind, name = labeler.label(pid, p[2], p[0], p[4]) if p else ("", "")
+        return name if kind == "app" else BROWSER if klass.startswith("chrome-") else klass
+    return None
+
+
 class GpuClients:
     """Per-process GPU busy time from DRM fdinfo (drm-engine-gpu, ns). Only processes found holding a
     /dev/dri fd are read each sample; discovery runs for new pids and fully once per rollup."""
@@ -1324,7 +1376,7 @@ def new_window(t):
             "scr": {"on_s": 0.0, "off_s": 0.0, "on_mAh": 0.0, "off_mAh": 0.0, "on_drop": 0, "off_drop": 0,
                     "bright_s": 0.0},
             "meas": {"int_mAh": 0.0, "cc_mAh": None, "cap_drop": 0},
-            "comp": {}, "comp_s": {}, "apps": {}, "net": {}, "cpuwake": {}, "seen": [0, 0], "wake": {}, "susp": {},
+            "comp": {}, "comp_s": {}, "apps": {}, "net": {}, "cpuwake": {}, "front": {}, "seen": [0, 0], "wake": {}, "susp": {},
             "events": [], "self_cpu_s": 0.0, "dis_s": 0.0, "chg_s": 0.0, "chg_mAh": 0.0, "trk": []}
 
 
@@ -1721,6 +1773,8 @@ def compact(w, c):
     most = min(20, int(c["APPS_PER_ROLLUP"]) * 3 // 4)
     r["net"] = top_of(w["net"], lambda v: sum(v[1:]), lambda v: [v[0]] + [round(x / 1000) for x in v[1:]], 2000, most)
     r["cpuwake"] = top_of(w["cpuwake"], lambda v: v[1], list, 10, most)
+    front = sorted(((k, round(v)) for k, v in w["front"].items() if v >= 0.5), key=lambda kv: -kv[1])
+    r["front"] = dict(front[:most])                  # seconds an app was in front with the screen on
     r["seen"] = [round(x) for x in w["seen"]]        # seconds in which each of the two was counted: none isn't zero
     wk = sorted(w["wake"].items(), key=lambda kv: (-kv[1][0], -kv[1][2]))
     r["wake"] = {k: v for k, v in wk[: int(c["WAKEUPS_PER_ROLLUP"])] if any(v)}
@@ -1764,6 +1818,7 @@ class ChargeLog:
         self.now_path = os.path.join(c["STATE_DIR"], "charge-now.json")
         self.rec = None
         self.wait = []                       # ended, but not in the file yet: the disk was full
+        self.done = []                       # ended, for the store
         self.dirty = False
         try:
             with open(self.now_path) as f:
@@ -1838,6 +1893,7 @@ class ChargeLog:
             r["cut"] = 1                                         # the end wasn't seen
         if r["t1"] - r["t0"] >= 120:
             self.wait.append(r)
+            self.done.append(r)
         self.flush()
 
     def flush(self):
@@ -2244,6 +2300,76 @@ def cmd_tune(c, args):
 
 # ---------------------------------------------------------------- daemon
 
+FRONT = ("screen", "app.screen_s", "s", "sum", (7, -1, -1))         # a metric of the store: seconds in front, per app
+
+
+class History:
+    """The same history once more as one SQLite file (lib/store.py), with what lib/modules.py measures. Whatever goes wrong here is
+    logged and tried again later; the recorder and its files don't depend on it."""
+
+    def __init__(self, c, labeler):
+        self.c, self.labeler = c, labeler
+        self.store, self.mods, self.wait, self.fault = None, None, 0.0, ""
+
+    def guarded(self, f, *args):
+        if self.fault and time.monotonic() < self.wait:
+            return
+        try:
+            self.open()
+            f(*args)
+            self.fault = ""
+        except Exception as e:
+            self.fault, self.wait = "%s: %s" % (type(e).__name__, e), time.monotonic() + 900
+            print("omamobile-battery: history.db: %s" % self.fault, file=sys.stderr)
+            self.close()
+
+    def open(self):
+        if self.store:
+            return
+        os.makedirs(self.c["STATE_DIR"], exist_ok=True)
+        store = lib("store").Store(os.path.join(self.c["STATE_DIR"], "history.db"))
+        try:
+            store.take_over(self.c["STATE_DIR"])
+            self.mods = self.mods or lib("modules").Modules(self.label, ROOT)
+            if ROOT:
+                self.mods.modem_manager = lambda: ""         # a test's phone has no modem of its own to ask
+            store.add_metrics([*self.mods.metrics, FRONT])
+        except BaseException:
+            store.close()
+            raise
+        self.store = store
+
+    def label(self, path):
+        web = self.labeler.cg_web.get(path)
+        return ("app", web) if web else label_cgroup(path)
+
+    def sample(self, secs, cgroups):
+        self.guarded(lambda: self.mods.sample(secs, cgroups))
+
+    def rollup(self, rec):
+        def put():
+            more = self.mods.values() + [[FRONT[1], "app", k, v] for k, v in rec["front"].items()]
+            self.store.rollup(dict(rec, more=more))
+            self.mods.clear()
+            if self.store.due():
+                self.store.thin(*(setting(self.c, k) * 1_000_000 for k in ("HISTORY_MAX_MB", "HISTORY_PRUNE_MB")))
+        self.guarded(put)
+
+    def charge(self, rec, running):
+        self.guarded(lambda: self.store.charge(rec, running))
+
+    def prediction(self, rec):
+        self.guarded(lambda: self.store.prediction(rec))
+
+    def close(self):
+        if self.store:
+            try:
+                self.store.close()
+            except Exception:
+                pass
+        self.store = None
+
+
 class Daemon:
     def __init__(self, c):
         self.c = c
@@ -2253,6 +2379,7 @@ class Daemon:
         self.acc.dir = Direction(os.path.join(c["STATE_DIR"], "current-sign"))
         self.per_app = PerApp(c, self.src)
         self.charge = ChargeLog(c)
+        self.history = History(c, self.acc.labeler)
         self.tuned = load_tuning(c, self.src, self.prof.capacity())
         self.pace = []                           # the last hours, for the estimate
         self.last_pred = 0.0
@@ -2273,6 +2400,12 @@ class Daemon:
         rec["profile"] = self.prof.name
         append_lines(path, [dump(rec)])
         self.last_disk = time.monotonic()
+        for r in self.charge.done:
+            self.history.charge(r, False)
+        self.charge.done = []
+        self.history.rollup(rec)
+        if self.charge.rec:
+            self.history.charge(self.charge.rec, True)
         try:
             thin(self.c)
         except (OSError, ValueError, KeyError, TypeError) as e:
@@ -2288,9 +2421,10 @@ class Daemon:
         e = estimate(self.pace, t, bat.get("cap"), plug, self.acc.dir.charging_ma(bat, plug), self.prof.capacity(), limit, self.tuned)
         if e:
             self.last_pred = t
+            rec = dict({"t0": int(t), "t1": int(t), "cap": bat["cap"]}, **e)
+            self.history.prediction(rec)
             try:
-                append_lines(os.path.join(self.c["STATE_DIR"], "predictions.jsonl"),
-                             [dump(dict({"t0": int(t), "t1": int(t), "cap": bat["cap"]}, **e))], sync=False)
+                append_lines(os.path.join(self.c["STATE_DIR"], "predictions.jsonl"), [dump(rec)], sync=False)
             except OSError:
                 pass
 
@@ -2298,7 +2432,7 @@ class Daemon:
         rd_ = self.c["RUN_DIR"]
         try:
             os.makedirs(rd_, exist_ok=True)
-            live = {"window": compact(w, self.c), "pid": os.getpid(), "version": VERSION,
+            live = {"window": compact(w, self.c), "history": self.history.fault or "ok", "pid": os.getpid(), "version": VERSION,
                     "profile": {"name": self.prof.name, "path": self.prof_path, "how": self.prof_how},
                     "per_app": self.per_app.state(), "updated": int(snap["wall"]), "boot": self.boot_id,
                     "self_cpu_total_s": round(sum(os.times()[:2]), 2),
@@ -2344,6 +2478,7 @@ class Daemon:
         self.pace = [pace_row(r, self.full()) for r in recent]
         wake_prev, susp_prev = wakeup_snapshot(self.src.wakeup), suspend_stats()
         cpu0 = sum(os.times()[:2])
+        front = None
         last_roll = prev["mono"]
         last_plug = prev.get("plug")
         last_dis = None
@@ -2365,7 +2500,13 @@ class Daemon:
             live = set(cur["procs"])
             self.acc.gpu.discover(live)
             gcur = self.acc.gpu.read()
+            on_s = w["scr"]["on_s"]
             self.acc.interval(prev, cur, w, gprev, gcur)
+            on_s = w["scr"]["on_s"] - on_s
+            if front and on_s > 0:                # the app that was in front when the stretch began
+                add(w["front"], front, on_s)
+            front = in_front(self.acc.labeler, cur["procs"]) if cur.get("screen") else None
+            self.history.sample(max(0.0, cur["mono"] - prev["mono"]), list(cur["cg_ids"].values()))
             self.per_app.interval(w, cur["cg_ids"], self.acc.labeler, prev.get("screen"), self.acc.radio,
                                   max(0.0, cur["boot"] - prev["boot"]))
             # The clock was set (it is wrong after a flat battery until the network corrects it): move the window along.
@@ -2434,6 +2575,7 @@ class Daemon:
                             self.write_rollup(w)
                         except OSError:
                             pass
+                self.history.close()
                 return 0
 
     flush_force = False
@@ -2830,6 +2972,8 @@ def merge(rows):
                     e[i] += v[i] * unit
         for i, x in enumerate(r.get("seen", ())[:2]):
             tot["seen"][i] += x
+        for k, v in r.get("front", {}).items():
+            add(tot["front"], k, v)
         for k, v in r.get("wake", {}).items():
             e = tot["wake"].setdefault(k, [0, 0, 0, 0])
             for i in range(4):
@@ -3167,6 +3311,32 @@ def timeline(c, hours=24.0, bucket=0, before=0.0, top=40, use=False):
             "per_app": [((live or {}).get("per_app") or {}).get(key, {}).get("state", "") for key in SWITCHES]}
 
 
+def history_page(c, rng):
+    """lib/history.py on the store; on the files while there is no store yet (without memory, temperatures, storage, signal)"""
+    history, path, end = lib("history"), os.path.join(c["STATE_DIR"], "history.db"), clocks()[0]
+    live, source = load_rollups(c, 1 << 40)[1] or {}, "files"
+    page = history.Page(rng, end, on_battery)
+    if os.path.exists(path) and live.get("history", "ok") == "ok":       # it stopped: then the files know more
+        try:
+            db = lib("store").connect_ro(path)
+            try:
+                source = "store" if page.store(db) else "files"
+            finally:
+                db.close()
+        except Exception as e:                   # sqlite3.Error; another version
+            print("omamobile-battery: history.db: %s" % e, file=sys.stderr)
+    if source == "store":
+        if live.get("window"):
+            page.rollup(live["window"])
+    else:
+        page = history.Page(rng, end, on_battery)
+        for r in load_rollups(c, page.sl[0][0])[0]:
+            page.rollup(r)
+    out = page.out(load_profile(c)[0].capacity())
+    out.update(version=VERSION, source=source, running=bool(live and os.path.exists(P("/proc/%s" % live.get("pid")))))
+    return out
+
+
 # ---------------------------------------------------------------- text output
 
 def fmt_d(sec):
@@ -3489,6 +3659,10 @@ def main(argv):
         return cmd_tune(c, rest)
     if cmd == "config":
         return cmd_config(c, rest)
+    if cmd == "history":                         # what the History page shows
+        rng = rest[0] if rest and rest[0] in ("day", "week", "month") else "day"
+        print(json.dumps(history_page(c, rng), separators=(",", ":")))
+        return 0
     hours, since, top, js = None, None, 10, False
     bucket, before = 0, 0.0
     i = 0

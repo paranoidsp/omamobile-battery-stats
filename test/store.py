@@ -60,7 +60,9 @@ class History(unittest.TestCase):
 
     def test_a_rollup_of_the_daemon_comes_out_the_same(self):
         r = self.window()
-        self.assertTrue(all(r[k] for k in B.new_window(0) if k != "v"), "a new field of the window is missing in this test")
+        self.assertTrue(all(r[k] for k in B.new_window(0) if k not in ("v", "front")),
+                        "a new field of the window is missing in this test")   # front: as app.screen_s, in more
+        r.pop("front")
         self.s.rollup(r)
         self.assertEqual(S.rollups(self.s.db), [r])
 
