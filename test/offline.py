@@ -343,6 +343,129 @@ ok(any(e[3] & omb.T_SLEEP for r in lines for e in r["trk"]) and any(e[3] & omb.T
 ok(lines[0]["cap0"] == 90 and lines[-1]["cap1"] == ph.cap, "levels at both ends of the record")
 ok(all(e[4] <= e[1] + 0.2 for r in lines for e in r["apps"].values()) and tot["apps"]["osk-guard"][4] > 0, "processor time with the screen off")
 
+# ------------------------------------------------------------------ network and wake-ups per app (the kernel part: test/kernel.py)
+
+ok("cg_ids" in omb.snapshot(d.src) and all(x["state"] != "on" for x in d.per_app.state().values()), "without the kernel's counters the recorder runs on")
+
+
+class FakeCounter:
+    """What a counter in the kernel would say; `now` is set by the test."""
+    now, opened, closed = {}, 0, 0
+
+    def __init__(self):
+        type(self).opened += 1
+
+    def counts(self):
+        return dict(self.now)
+
+    def forget(self, key):
+        del type(self).now[key]
+
+    def cost(self):
+        return {"runs": 0, "ns": 0}
+
+    def close(self):
+        type(self).closed += 1
+
+
+Net_, Wake_ = type("Net_", (FakeCounter,), {}), type("Wake_", (FakeCounter,), {})
+
+
+class Labels_:
+    cg_web = {"/user.slice/app-web.scope": "web:example.org"}
+
+
+for n_, i_ in (("wlan0", 3), ("rmnet_data0", 4), ("tailscale0", 5), ("lo", 1)):
+    w("/sys/class/net/%s/ifindex" % n_, str(i_))
+ROUTE_ = "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\n%s\t00000000\t0101A8C0\t0003\t0\t0\t%d\t00000000\n"
+w("/proc/net/route", ROUTE_ % ("wlan0", 600))
+IDS_ = {10: "/system.slice/sync.service", 11: "/user.slice/app-web.scope", 12: "/lxc.payload.waydroid/uid_10099", 13: "/system.slice/tailscaled.service"}
+Net_.now = {(10, 3, 0): 5000}
+pc_ = dict(c)
+pa_ = omb.PerApp(pc_, d.src, (("PER_APP_NETWORK", Net_), ("PER_APP_WAKEUPS", Wake_)))
+pa_.switch()
+w_ = omb.new_window(0)
+pa_.interval(w_, IDS_, Labels_, True, {"wifi": 0, "cell": 0})
+ok(not w_["net"], "what was sent before the recorder started isn't its business")
+Net_.now = {(10, 3, 0): 1005000, (10, 3, 1): 500000, (11, 4, 0): 3000000, (11, 5, 1): 7000, (12, 3, 0): 2000000, (99, 3, 1): 9000}
+Wake_.now = {(10,): 40, (11,): 7}
+pa_.interval(w_, IDS_, Labels_, False, {"wifi": 3600, "cell": 7200})
+n_ = w_["net"]
+ok(n_["sync"][1:] == [1000000, 500000, 0, 0, 0, 0] and n_["web:example.org"][1:] == [0, 0, 3000000, 0, 0, 7000], "bytes go to their app and interface: %s" % n_)
+ok(n_["(ended)"][2] == 9000 and sum(sum(v[1:]) for v in n_.values()) == 6516000, "nothing is lost, not even from what lived shorter than a reading")
+android_ = n_["Android app 10099"]
+ok(android_[1:] == [2000000, 0, 0, 0, 0, 0], "Android's packets count for the way they leave the phone")
+ok(abs(sum(v[3] for v in w_["apps"].values()) - 3) < 1e-9 and abs(w_["apps"]["web:example.org"][3] - 2) < 1e-9, "the radio's power is shared out by bytes")
+ok(w_["cpuwake"] == {"sync": ["system-service", 40, 40], "web:example.org": ["app", 7, 7]}, "wake-ups with the screen off")
+w("/proc/net/route", ROUTE_ % ("rmnet_data0", 700))
+Net_.now[(12, 3, 0)] += 1000
+pa_.interval(w_, IDS_, Labels_, True, {})
+ok(n_["Android app 10099"][3] == 1000 and omb.label_cgroup("/lxc.payload.waydroid/uid_1000/pid_5") == ("app", "Android"), "... mobile data when that is the way out")
+del IDS_[11]
+Net_.now[(11, 4, 0)] += 500
+pa_.interval(w_, IDS_, Labels_, True, {})
+ok(n_["web:example.org"][3] == 3000500 and (11, 4, 0) in Net_.now, "an app that has ended keeps its last bytes")
+pa_.interval(w_, IDS_, Labels_, True, {})
+ok((11, 4, 0) not in Net_.now and 11 not in pa_.names, "... and is then removed from the kernel's table")
+r_ = omb.compact(w_, c)
+ok(r_["net"]["sync"] == ["system-service", 1000, 500, 0, 0, 0, 0] and omb.merge([r_, r_])["net"]["sync"][1] == 2000000, "stored as kB, added up as bytes")
+many_ = {"a%d" % i: ["app", i * 1000, 0, 0, 0, 0, 0] for i in range(60)}
+t_ = omb.compact(dict(w_, net=many_), c)["net"]
+ok(len(t_) == 21 and sum(v[1] for v in t_.values()) == sum(range(60)), "at most 20 apps and the rest: %d" % len(t_))
+again_ = omb.compact(omb.merge([dict(r_, net=t_)] * 2), c)["net"]
+ok(sum(v[1] for v in again_.values()) == 2 * sum(range(60)) and len(again_) == 21, "merged again nothing is lost")
+pc_["PER_APP_NETWORK"] = "off"
+pa_.switch()
+Net_.now = {(10, 3, 0): 99000000}
+pa_.interval(w_, IDS_, Labels_, True, {})
+ok(Net_.closed == 1 and Wake_.closed == 0 and n_["sync"][1] == 1000000, "switched off it stops at once, the other goes on")
+pc_["PER_APP_NETWORK"] = "on"
+pa_.switch()
+pa_.interval(w_, IDS_, Labels_, True, {})
+ok(Net_.opened == 2 and n_["sync"][1] == 1000000, "switched on again it doesn't count what happened in between")
+
+
+class Broken_(FakeCounter):
+    def __init__(self):
+        raise OSError(1, "Operation not permitted")
+
+
+pa_ = omb.PerApp(dict(c), d.src, (("PER_APP_NETWORK", Broken_), ("PER_APP_WAKEUPS", Wake_)))
+pa_.switch()
+pa_.switch()
+ok(pa_.state()["PER_APP_NETWORK"]["state"].endswith("not permitted") and pa_.state()["PER_APP_WAKEUPS"]["state"] == "on", "a counter that can't run is left out, and `status` says why")
+ok(omb.merge([lines[0], r_])["net"] and not omb.merge([dict(lines[0], net={})])["net"] and omb.merge([{k: v for k, v in lines[0].items() if k not in ("net", "cpuwake")}])["t1"], "rows of older versions have neither")
+Net_.now = {(10, 3, 0): 1}
+pa_ = omb.PerApp(dict(c), d.src, (("PER_APP_NETWORK", Net_), ("PER_APP_WAKEUPS", Wake_)))
+pa_.switch()
+Net_.now, Wake_.now = {(10, 3): 5}, {(10,): 1000}
+w_ = omb.new_window(0)
+closed_ = Net_.closed
+pa_.interval(w_, IDS_, Labels_, True, {})
+ok(pa_.state()["PER_APP_NETWORK"]["state"].startswith("stopped after a fault") and Net_.closed == closed_ + 1 and w_["cpuwake"]["sync"][1] == 960,
+   "a fault in one counter takes it off, the other goes on")
+Wake_.cost = lambda self: 1 / 0
+ok(pa_.state()["PER_APP_WAKEUPS"]["state"].startswith("stopped after a fault") and not pa_.on, "... also when only its cost can't be read")
+del Wake_.cost
+pa_.switch()
+ok(not pa_.on, "... it isn't tried again by itself")
+Net_.now = {}
+for v_ in ("off", "on"):
+    pa_.c["PER_APP_NETWORK"] = v_
+    pa_.switch()
+ok(list(pa_.on) == ["PER_APP_NETWORK"], "... but by switching it off and on")
+ok(omb.label_cgroup("/system.slice/system-sshd.slice/sshd@3-192.0.2.7:22-192.0.2.9:51514.service") == ("system-service", "sshd"), "no address from a service's name")
+ok([omb.label_cgroup("/user.slice/user@1000.service/session.slice/%s.service" % n)[1] for n in ("wayland-wm@hyprland.desktop", "x@192.0.2.7.desktop", "a@b@c.desktop")]
+   == ["wayland-wm@hyprland.desktop", "x", "a"], "... but the compositor keeps its own")
+ok(omb.merge([dict(r_, net={"x": [5, 6, 7, 8]})])["net"] == {}, "a row of another shape is left out")
+for prog_ in (omb.net_prog(5, 1), omb.wake_prog(6, 7)):
+    at_ = [prog_[i:i + 8] for i in range(0, len(prog_), 8)]
+    to_ = [i + 1 + int.from_bytes(x[2:4], "little", signed=True) for i, x in enumerate(at_) if x[0] in (omb.JUMP, omb.IF_EQ, omb.IF_NOT)]
+    ok(all(0 < t < len(at_) and at_[t - 1][0] != 0x18 for t in to_) and at_[-1][0] == 0x95, "every jump of a program lands inside it (%s of %d)" % (to_, len(at_)))
+for n_ in ("wlan0", "rmnet_data0", "tailscale0", "lo"):
+    os.unlink(FAKE + "/sys/class/net/%s/ifindex" % n_)
+os.unlink(FAKE + "/proc/net/route")
+
 # ------------------------------------------------------------------ flat battery, wrong clock
 
 SAFE = os.path.join(TMP, "flat")
@@ -586,7 +709,11 @@ ok(omb.thin(cy), "a year is thinned out")
 sizes = {f: os.path.getsize(os.path.join(YEAR, f)) for f in sorted(os.listdir(YEAR))}
 charges = omb.load_charges(cy)
 print("# a made-up year on disk: %s, %d charges" % (", ".join("%s %.2f MB" % (k, v / 1e6) for k, v in sizes.items()), len(charges)))
-ok(sum(sizes.values()) < omb.setting(c, "HISTORY_MAX_MB") * 1e6 / 2, "a year fits twice into what is kept")
+full_ = {"some-app-name-%02d" % i: ["app"] + [98765] * 6 for i in range(40)}, {"some-app-name-%02d" % i: ["app", 123456, 12345] for i in range(40)}
+full_ = omb.compact(dict(omb.new_window(0), net={k: [v[0]] + [x * 1000 for x in v[1:]] for k, v in full_[0].items()}, cpuwake=full_[1]), dict(c, APPS_PER_ROLLUP="15"))
+worst_ = 366 * 25 * len(json.dumps([full_["net"], full_["cpuwake"]], separators=(",", ":")))       # hours and days
+ok(sum(sizes.values()) + worst_ < omb.setting(c, "HISTORY_MAX_MB") * 1e6 * 0.9,
+   "a year fits into what is kept (%.1f MB), also with every row full of apps (%.1f MB)" % (sum(sizes.values()) / 1e6, (sum(sizes.values()) + worst_) / 1e6))
 span = (omb.read_rows(os.path.join(YEAR, "history.jsonl"))[-1]["t1"] - omb.read_rows(os.path.join(YEAR, "history.jsonl"))[0]["t0"]) / 86400
 ok(356 <= span <= 373, "a year of hours is kept (%.0f days beside the 7 in detail)" % span)
 for by_day in (False, True):
@@ -597,6 +724,11 @@ yr = omb.timeline(cy, 8760.0, 86400)
 t1_ = omb.time.perf_counter()
 mo = omb.timeline(cy, 720.0, 14400)
 t2_ = omb.time.perf_counter()
+us_ = omb.timeline(cy, 720.0, 14400, use=True)
+ok(sum(x[1] + x[2] for b in us_["buckets"] for x in b.get("n", [])) > 1000 and all(x[0] < len(us_["users"]) for b in us_["buckets"] for x in b.get("n", []) + b.get("c", []))
+   and not any("n" in b or "c" in b for b in mo["buckets"]), "timeline --use has network use and wake-ups per app; without it nothing is added")
+cli_ = subprocess.run([sys.executable, "-I", BIN, "timeline", "-H", "24", "--use"], capture_output=True, text=True, env=dict(os.environ, OMB_STATE_DIR=YEAR))
+ok(cli_.returncode == 0 and "users" in json.loads(cli_.stdout), "timeline --use on the command line")
 print("# timeline: a year %.2f s, %d kB; 30 days %.2f s, %d kB" % (t1_ - t0_, len(omb.dump(yr)) / 1000, t2_ - t1_, len(omb.dump(mo)) / 1000))
 late = END - 20 * 86400
 ok(omb.read_rows(os.path.join(YEAR, "history.jsonl"), late, ordered=True) == [r for r in omb.read_rows(os.path.join(YEAR, "history.jsonl")) if r["t1"] >= late],
