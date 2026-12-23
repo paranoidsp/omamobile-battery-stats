@@ -112,12 +112,18 @@ def main(argv):
             r["apps"] = {k: [APPS[k][0], round(cpu * x / tot, 2), round(on * .3 * x / tot, 2), round(e * x / tot, 4),
                              round(0 if on > dt / 2 else cpu * x / tot, 1)] for k, x in w.items() if x}
             if net:
-                r["net"] = {}
+                r["net"], r["cpuwake"], r["seen"] = {}, {}, [round(awake + susp)] * 2
                 for k, m in (("org.chromium.Chromium", 9e4), ("com.anthropic.Claude", 6e3), ("web:music.youtube.com", 3e4),
                              ("web:discord.com", 8e3), ("tailscaled", 900), ("org.gnome.Maps", 2e4)):
-                    b = int(m * r["apps"].get(k, [0, 0])[1] * rng.uniform(.4, 1.6))
+                    b = int(m * r["apps"].get(k, [0, 0])[1] * rng.uniform(.4, 1.6)) // 100      # kB
                     home = plug or load < .5
-                    r["net"][k] = [b, b // 9, 0, 0] if home else [0, 0, b, b // 9]
+                    r["net"][k] = ["app", b, b // 9, 0, 0, 0, 0] if home else ["app", 0, 0, b, b // 9, 0, 0]
+                r["net"]["foot"] = ["app", 0, 0, 0, 0, b // 9, b // 40]          # over the VPN
+                for k in r["apps"]:
+                    often = {"org.chromium.Chromium": 9, "com.anthropic.Claude": 4, "web:music.youtube.com": 25, "tailscaled": 3}.get(k, .4)
+                    n = int(often * (awake - on) * rng.uniform(.5, 1.5))
+                    if n:
+                        r["cpuwake"][k] = [r["apps"][k][0], n + int(often * 3 * on), n]
             r["wake"] = {n: [rng.randint(0, k), rng.randint(k, 9), rng.randint(0, 9000 * k), 0] for n, k in WAKES} if susp else {}
             r["susp"] = {"success": max(1, int(susp // 240)) if susp else 0, "fail": rng.randint(0, 9) // 9}
             r["boot"], r["profile"] = "5eed5eed", "made-up phone"

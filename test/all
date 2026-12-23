@@ -71,4 +71,6 @@ out=$(python3 -I test/heavy-load.py) || fail "time left under a heavy load: $(gr
 pass "time left under a heavy load: after a quiet day, a night asleep, a restart, a moment on the cable"
 out=$(python3 -I test/tuning.py "$r/usr/bin/omamobile-battery" 1) || fail "the forecast learns: $(grep '^not ok' <<<"$out")"
 pass "${out##*$'\n'}"
+out=$(python3 test/per-app-review.py 2>&1) || fail "per app: names without addresses, faults: $out"
+pass "per app: names without addresses, a fault at any step leaves the recorder running"
 python3 -I test/offline.py "$r"

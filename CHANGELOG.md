@@ -3,6 +3,12 @@
 What changes for someone using the phone, newest first. A version is what `pacman -Q` shows (without the
 final `-1`). Features raise the middle number, fixes the last.
 
+## 0.4.0 (unreleased)
+
+- Data use per app: how much each app sent and received over Wi-Fi, mobile data and the VPN (`omamobile-battery network`). Only sums; never what or with whom.
+- Wake-ups per app: which apps keep taking the processor out of idle, also with the screen off (`omamobile-battery wakeups`).
+- Each has a switch in Settings > Power & Battery. Nothing leaves the phone.
+
 ## 0.3.0 (unreleased)
 
 - Time left and time to full learn from this phone: how much its battery really holds, how fast it takes the last part of a charge, and how you usually use it. It looks every two days, on the phone itself. New values are only used if they would have been better on charges and days it did not learn from; otherwise the old ones stay.

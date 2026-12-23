@@ -83,3 +83,33 @@ set = ["/usr/lib/omamobile-settings/backends/root.sh", "battery_measure_off", "{
 get = ["/usr/bin/omamobile-battery", "config", "get"]
 get_path = "measure_screen_off"
 requires = ["/usr/bin/omamobile-battery", "config", "get"]
+
+["battery.network_per_app"]
+title = "Data use per app"
+summary = "How much each app sends and receives, never what or with whom. Stays on this phone."
+page = "Power & Battery"
+section = "Battery history"
+order = 1104
+type = "bool"
+default = true
+scope = "system"
+enforce = false
+set = ["/usr/lib/omamobile-settings/backends/root.sh", "battery_net_apps", "{value}"]
+get = ["/usr/bin/omamobile-battery", "config", "get"]
+get_path = "network_per_app"
+requires = ["/usr/bin/omamobile-battery", "config", "get"]
+
+["battery.wakeups_per_app"]
+title = "Wake-ups per app"
+summary = "Which apps keep the processor busy, also with the screen off. Stays on this phone."
+page = "Power & Battery"
+section = "Battery history"
+order = 1105
+type = "bool"
+default = true
+scope = "system"
+enforce = false
+set = ["/usr/lib/omamobile-settings/backends/root.sh", "battery_wake_apps", "{value}"]
+get = ["/usr/bin/omamobile-battery", "config", "get"]
+get_path = "wakeups_per_app"
+requires = ["/usr/bin/omamobile-battery", "config", "get"]
