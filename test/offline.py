@@ -269,8 +269,8 @@ for k in ("screen", "cpu", "gpu", "wifi", "cell", "suspend", "cpu_awake"):
     ok(comp.get(k, 0) > 0, "component %s estimated (%.2f mAh)" % (k, comp.get(k, 0)))
 ok(comp["suspend"] - 600 * 5 / 3600 < 0.01, "suspend energy = 600 s x 5 mA")
 apps = tot["apps"]
-ok("web:music.youtube.com" in apps, "Chromium --app web app grouped by cgroup (renderer+gpu-process): %s" % sorted(apps))
-ok(apps["web:music.youtube.com"][2] > 0, "web app has GPU time from DRM fdinfo (%.1f s)" % apps["web:music.youtube.com"][2])
+ok("org.chromium.Chromium" in apps, "Chromium --app web app grouped by cgroup (renderer+gpu-process): %s" % sorted(apps))
+ok(apps["org.chromium.Chromium"][2] > 0, "web app has GPU time from DRM fdinfo (%.1f s)" % apps["org.chromium.Chromium"][2])
 g = apps.get("osk-guard", ["", 0, 0, 0])
 ok(g[0] == "user-service" and g[1] > 60, "short-lived processes are charged to the unit that ran them (%s)" % g)
 ex = apps.get("kernel (irq, exited)", ["", 0, 0, 0])
@@ -371,8 +371,17 @@ class FakeCounter:
 Net_, Wake_ = type("Net_", (FakeCounter,), {}), type("Wake_", (FakeCounter,), {})
 
 
+w("/usr/share/applications/yt.desktop", "[Desktop Entry]\nName=Tunes\nExec=omarchy-launch-webapp https://tunes.example/\n")
+w("/usr/share/applications/id.desktop", "[Desktop Entry]\nName=Board\nExec=chromium --app-id=abcd\n[Desktop Action x]\nName=no\nExec=no --app=https://no.example\n")
+wa_ = omb.WebApps()
+ok([wa_.label(["chromium", x]) for x in ("--app=https://tunes.example", "--app-id=abcd", "--app=https://secret.example/a", "--type=renderer")]
+   == ["Tunes", "Board", omb.BROWSER, None], "an installed web app has its name, any other page is the browser")
+old_ = omb.no_sites({"apps": {"web:a.example": ["app", 1, 2, 3], omb.BROWSER: ["app", 1, 1, 1], "x": ["app", 9, 9, 9]}, "net": {"chrome-app:q": ["app", 5]}})
+ok(old_ == {"apps": {omb.BROWSER: ["app", 2, 3, 4], "x": ["app", 9, 9, 9]}, "net": {omb.BROWSER: ["app", 5]}}, "old rows lose the sites, not the numbers")
+
+
 class Labels_:
-    cg_web = {"/user.slice/app-web.scope": "web:example.org"}
+    cg_web = {"/user.slice/app-web.scope": "Example"}
 
 
 for n_, i_ in (("wlan0", 3), ("rmnet_data0", 4), ("tailscale0", 5), ("lo", 1)):
@@ -391,12 +400,12 @@ Net_.now = {(10, 3, 0): 1005000, (10, 3, 1): 500000, (11, 4, 0): 3000000, (11, 5
 Wake_.now = {(10,): 40, (11,): 7}
 pa_.interval(w_, IDS_, Labels_, False, {"wifi": 3600, "cell": 7200}, 30.0)
 n_ = w_["net"]
-ok(n_["sync"][1:] == [1000000, 500000, 0, 0, 0, 0] and n_["web:example.org"][1:] == [0, 0, 3000000, 0, 0, 7000], "bytes go to their app and interface: %s" % n_)
+ok(n_["sync"][1:] == [1000000, 500000, 0, 0, 0, 0] and n_["Example"][1:] == [0, 0, 3000000, 0, 0, 7000], "bytes go to their app and interface: %s" % n_)
 ok(n_["(ended)"][2] == 9000 and sum(sum(v[1:]) for v in n_.values()) == 6516000, "nothing is lost, not even from what lived shorter than a reading")
 android_ = n_["Android app 10099"]
 ok(android_[1:] == [2000000, 0, 0, 0, 0, 0], "Android's packets count for the way they leave the phone")
-ok(abs(sum(v[3] for v in w_["apps"].values()) - 3) < 1e-9 and abs(w_["apps"]["web:example.org"][3] - 2) < 1e-9, "the radio's power is shared out by bytes")
-ok(w_["cpuwake"] == {"sync": ["system-service", 40, 40], "web:example.org": ["app", 7, 7]}, "wake-ups with the screen off")
+ok(abs(sum(v[3] for v in w_["apps"].values()) - 3) < 1e-9 and abs(w_["apps"]["Example"][3] - 2) < 1e-9, "the radio's power is shared out by bytes")
+ok(w_["cpuwake"] == {"sync": ["system-service", 40, 40], "Example": ["app", 7, 7]}, "wake-ups with the screen off")
 w("/proc/net/route", ROUTE_ % ("rmnet_data0", 700))
 Net_.now[(12, 3, 0)] += 1000
 pa_.interval(w_, IDS_, Labels_, True, {})
@@ -404,7 +413,7 @@ ok(n_["Android app 10099"][3] == 1000 and omb.label_cgroup("/lxc.payload.waydroi
 del IDS_[11]
 Net_.now[(11, 4, 0)] += 500
 pa_.interval(w_, IDS_, Labels_, True, {})
-ok(n_["web:example.org"][3] == 3000500 and (11, 4, 0) in Net_.now, "an app that has ended keeps its last bytes")
+ok(n_["Example"][3] == 3000500 and (11, 4, 0) in Net_.now, "an app that has ended keeps its last bytes")
 pa_.interval(w_, IDS_, Labels_, True, {})
 ok((11, 4, 0) not in Net_.now and 11 not in pa_.names, "... and is then removed from the kernel's table")
 r_ = omb.compact(w_, c)
@@ -862,7 +871,7 @@ for sub in (["summary"], ["summary", "--since", "boot"], ["apps"], ["components"
     ok(rc == 0 and out.strip(), "CLI %s (%s)" % (" ".join(sub), (out.strip().splitlines() or [""])[0][:90]))
 rc, out, _ = cli("summary", "-H", "48")
 print("# " + out.replace("\n", "\n# "))
-ok("by component" in out and "web:music.youtube.com" in out and "alarmtimer" in out, "summary text shows components, apps, wakeups")
+ok("by component" in out and "org.chromium.Chromium" in out and "alarmtimer" in out, "summary text shows components, apps, wakeups")
 rc, out, _ = cli("bogus")
 ok(rc == 2, "unknown command -> usage, rc 2")
 

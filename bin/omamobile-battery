@@ -49,7 +49,7 @@ import sys
 import time
 import zlib
 
-VERSION = "0.4.0"
+VERSION = "0.4.1"
 SCHEMA = "omamobile-battery-stats/1"
 TIMELINE_SCHEMA = "omamobile-battery-timeline/1"
 ROOT = os.environ.get("OMB_ROOT", "")
@@ -774,21 +774,56 @@ def label_cgroup(cg):
     return "system", leaf
 
 
-def app_label_for_cmdline(cmd):
-    """Chromium-style web apps: --app=URL / --app-id=ID."""
-    for a in cmd:
-        if a.startswith("--app="):
-            url = a[6:]
-            host = url.split("://", 1)[-1].split("/", 1)[0]
-            return "web:" + (host or url)
-        if a.startswith("--app-id="):
-            return "chrome-app:" + a[9:]
-    return None
+BROWSER = "org.chromium.Chromium"        # the label its ordinary windows have
+DESKTOP_DIRS = ("/home/*/.local/share/applications", "/usr/local/share/applications", "/usr/share/applications")
+
+
+class WebApps:
+    """What a Chromium process with --app is called: the name of the web app if it is installed as an app of its own,
+    otherwise just the browser. The site's address is never kept."""
+    def __init__(self):
+        self.names, self.next = {}, 0
+
+    def read(self):
+        self.names = {}
+        for d in DESKTOP_DIRS:
+            for path in sorted(glob.glob(P(d + "/*.desktop"))):
+                name = ex = None
+                for ln in (rd(path) or "").split("\n[Desktop Action", 1)[0].splitlines():
+                    if ln.startswith("Name=") and not name:
+                        name = ln[5:].strip()
+                    elif ln.startswith("Exec=") and not ex:
+                        ex = ln[5:]
+                m = re.search(r"--app(?:-id)?=[\"']?([^\s\"']+)", ex or "") or re.search(r"launch-webapp\s+[\"']?([^\s\"']+)", ex or "")
+                if name and m:
+                    self.names.setdefault(m.group(1).rstrip("/"), name)
+
+    def label(self, cmd):
+        """None: not a web app"""
+        for a in cmd:
+            if a.startswith(("--app=", "--app-id=")):
+                key = a.split("=", 1)[1].rstrip("/")
+                if key not in self.names and time.monotonic() >= self.next:
+                    self.next = time.monotonic() + 600
+                    self.read()
+                return self.names.get(key, BROWSER)
+        return None
+
+
+def no_sites(r):
+    """Rows from before 0.4.1 named the sites of web apps: they count as the browser"""
+    for part in ("apps", "net", "cpuwake"):
+        d = r.get(part)
+        for k in [k for k in d or () if k.startswith(("web:", "chrome-app:"))]:
+            v, old = d.pop(k), d.get(BROWSER)
+            d[BROWSER] = v if not old else [old[0]] + [a + b for a, b in zip(old[1:], v[1:], strict=False)]
+    return r
 
 
 class Labeler:
     def __init__(self):
         self.cache = {}          # (pid, start) -> (kind, label, cgroup)
+        self.web_apps = WebApps()
         self.cg_web = {}         # cgroup -> web label
         self.cg_checked = set()
         self.hypr = {}           # cgroup -> class (from Hyprland clients)
@@ -815,7 +850,7 @@ class Labeler:
         try:
             with open(P("/proc/%d/cmdline" % pid), "rb") as f:
                 cmd = f.read(4096).split(b"\0")
-            web = app_label_for_cmdline([c.decode(errors="replace") for c in cmd])
+            web = self.web_apps.label([c.decode(errors="replace") for c in cmd])
         except OSError:
             web = None
         if web and cg:
@@ -827,7 +862,7 @@ class Labeler:
             for other in (rd(P("/sys/fs/cgroup" + cg + "/cgroup.procs")) or "").split()[:64]:
                 try:
                     with open(P("/proc/%s/cmdline" % other), "rb") as f:
-                        o = app_label_for_cmdline([x.decode(errors="replace") for x in f.read(4096).split(b"\0")])
+                        o = self.web_apps.label([x.decode(errors="replace") for x in f.read(4096).split(b"\0")])
                 except OSError:
                     o = None
                 if o:
@@ -866,6 +901,8 @@ class Labeler:
                     klass = cl.get("class") or cl.get("initialClass")
                     if not pid or not klass:
                         continue
+                    if klass.startswith("chrome-"):      # it names the site
+                        klass = BROWSER
                     for ln in (rd(P("/proc/%d/cgroup" % pid)) or "").splitlines():
                         if ln.startswith("0::"):
                             kind, _ = label_cgroup(ln[3:])
@@ -2445,7 +2482,7 @@ def read_rows(path, since_ts=0, ordered=False, strict=False):
                 try:
                     r = json.loads(line)
                     if r["t1"] >= since_ts and r["t0"] <= r["t1"]:
-                        rows.append(r)
+                        rows.append(no_sites(r) if '"web:' in line or '"chrome-app:' in line else r)
                 except (ValueError, KeyError, TypeError):
                     continue
     except OSError as e:
