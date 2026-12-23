@@ -270,7 +270,8 @@ class Store:
 
     def _drop_oldest(self):
         """Charges stay: they are small, and the estimates learn from them."""
-        old = self.db.execute("SELECT id FROM span ORDER BY t0, step LIMIT 200").fetchall()
+        # a day before its first hour: cut off in between, the rest makes a new day, and no day counts what is gone
+        old = self.db.execute("SELECT id FROM span ORDER BY t0, step DESC LIMIT 200").fetchall()
         if len(old) < 200:
             return False
         self.db.executemany("DELETE FROM value WHERE span=?", old)
