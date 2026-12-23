@@ -101,7 +101,9 @@ What the Battery tab of the system monitor draws. `-H` is the range, `--bucket` 
   "parts": [id], "apps": [[id, kind]], "wakes": [name], "users": [[id, kind]],      with --use
   "buckets": [ { "t0", "t1", "bat" (share of time on battery), "mAh", "drop", "in" (mAh charged), "on", "awake", "susp", "sok", "sfail",
                  "p": [[part, mAh, s]], "a": [[app, mAh, cpu s, gpu s, cpu s with the screen off]], "w": [[wake, wakeups, activations, ms]],
-                 "n": [[user, kB Wi-Fi, kB mobile, kB other]], "c": [[user, wake-ups, with the screen off]] } ],      with --use
+                 "n": [[user, kB Wi-Fi, kB mobile, kB other]], "c": [[user, wake-ups, with the screen off]],
+                 "seen": [s with network counted, s with wake-ups counted] } ],      with --use: no seconds means not measured, not none
+  "per_app": [network, wake-ups],         "on", "off", or why it can't; "" = the recorder isn't running
   "before": [[t0, t1, mAh, drop, screen on s]], "events": [[event, time, %]] }
 ```
 
