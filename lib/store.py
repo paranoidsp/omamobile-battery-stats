@@ -275,8 +275,8 @@ class Store:
         if len(old) < 200:
             return False
         self.db.executemany("DELETE FROM value WHERE span=?", old)
-        self.db.execute("DELETE FROM event WHERE at<=(SELECT t0 FROM span WHERE id=?)", old[-1])
         self._drop(old)
+        self.db.execute("DELETE FROM event WHERE at<(SELECT min(t0) FROM span)")
         return True
 
     def _drop(self, ids):
