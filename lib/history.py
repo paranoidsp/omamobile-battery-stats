@@ -22,6 +22,7 @@ import time
 SCHEMA = "omamobile-history/1"
 DAYS = {"day": 1, "week": 7, "month": 30}
 APPS = 40
+BROWSER = "org.chromium.Chromium"        # as in store.py
 DAY = "day/%d/%d"
 # what is shown of an app: (field of a rollup, the numbers in it to add up)
 APP = {"mAh": ("apps", (3,)), "cpu": ("apps", (1,)), "wifi": ("net", (1, 2)), "mobile": ("net", (3, 4)), "vpn": ("net", (5, 6)),
@@ -93,8 +94,12 @@ class Page:
         n = self.n = len(self.sl)
         self.total, self.apps, self.kinds, self.woke, self.temps = Sums(n), {}, {}, {}, {}
         self.free = self.first = None
+        from store import as_today                              # beside this file; whoever loads it has the folder in its path
+        self.today = as_today
 
     def app(self, name, kind=""):
+        was, name = name, self.today(kind or "app", name)[1]     # an old row may still have an address in it
+        kind = "app" if name != was and name == BROWSER else kind
         if kind or name not in self.kinds:
             self.kinds[name] = kind or "app"
         return self.apps.setdefault(name, Sums(self.n))

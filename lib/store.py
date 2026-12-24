@@ -14,6 +14,7 @@ Errors are sqlite3.Error; a failed write leaves the file as it was.
 """
 import json
 import os
+import re
 import secrets
 import sqlite3
 from itertools import zip_longest
@@ -53,6 +54,9 @@ STEPS = (0, 3600, DAY)
 PREDICTIONS = 13000                     # the newest that stay: 90 days at one every 10 minutes. By number, a clock can be wrong
 BROWSER = "org.chromium.Chromium"       # as in bin/omamobile-battery
 SITES = ("web:", "chrome-app:")
+SITE_WINDOW = re.compile(r"chrome-.*|[^.]*-.*__.*|.*-(Default|Profile[ _]?[0-9]+|Guest Profile)"
+                         r"|(chromium|brave|msedge|microsoft-edge|vivaldi|thorium|opera|helium)\b.*-.*[.].*", re.I | re.S)
+PLAIN = set()
 COL = {0: "keep_detail", 3600: "keep_hour", DAY: "keep_day"}
 
 # a rollup's fields <-> metrics; the numbers of a row stand in this order after its kind
@@ -445,7 +449,7 @@ def rollups(db, since=0, until=1 << 40, by_day=False, ids=None):
             r["boot"] = boot
         if n > 1:
             r["n"] = n
-        out.append(r)
+        out.append(no_sites(r))
     return out
 
 
@@ -458,21 +462,43 @@ def predictions(db, since=0):
     return [json.loads(d) for d, in db.execute("SELECT data FROM prediction WHERE t>=? ORDER BY t, id", (since,))]
 
 
+def as_today(kind, name):
+    """(kind, name) as it would be recorded now. Before 0.4.1 a web app's window or site was named by its address, before 0.4.0
+    a service with its instance, which for a login over SSH is both addresses."""
+    if name.startswith(SITES) or kind == "app" and SITE_WINDOW.fullmatch(name):
+        return "app", BROWSER
+    if "@" in name and not re.fullmatch(r"[^@]+@[A-Za-z][A-Za-z0-9_-]*\.desktop", name):
+        name = name.split("@", 1)[0] or "service"
+    return kind, name
+
+
+def old_names(d):
+    """The names in one part of a row that are called something else today. PLAIN: those that need no second look."""
+    out = []
+    for k in d.keys() - PLAIN:
+        if as_today(d[k][0], k)[1] != k:
+            out.append(k)
+        elif as_today("app", k)[1] == k:
+            PLAIN.add(k)
+    return out
+
+
 def no_sites(r):
-    """Rows from before 0.4.1 name the sites of web apps. No address gets into this file: they count as the browser."""
+    """A row under today's names: no address gets into this file, and an old one in it isn't shown. The same rule is in
+    bin/omamobile-battery."""
     r = dict(r)
     for part in ("apps", "net", "cpuwake"):
-        if any(k.startswith(SITES) for k in r.get(part, ())):
+        if old_names(r.get(part) or {}):
             out = {}
             for k, v in r[part].items():
-                k = BROWSER if k.startswith(SITES) else k
-                old = out.get(k)
-                out[k] = [old[0], *(a + b for a, b in zip_longest(old[1:], v[1:], fillvalue=0))] if old else v
+                kind, name = as_today(v[0], k)
+                old = out.get(name)
+                out[name] = [old[0], *(a + b for a, b in zip_longest(old[1:], v[1:], fillvalue=0))] if old else [kind, *v[1:]]
             r[part] = out
-    if any(m[2].startswith(SITES) for m in r.get("more", ())):
+    if any(as_today(kind, name)[1] != name for _m, kind, name, _v in r.get("more", ())):
         out = {}
         for metric, kind, name, v in r["more"]:
-            k = (metric, "app", BROWSER) if name.startswith(SITES) else (metric, kind, name)
+            k = (metric, *as_today(kind, name))
             out[k] = out.get(k, 0) + v
         r["more"] = [[*k, v] for k, v in out.items()]
     return r
