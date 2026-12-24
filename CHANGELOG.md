@@ -3,6 +3,10 @@
 What changes for someone using the phone, newest first. A version is what `pacman -Q` shows (without the
 final `-1`). Features raise the middle number, fixes the last.
 
+## 0.6.2 (unreleased)
+
+- The recorder looks as soon as the screen goes on or off, within 5 seconds instead of up to two minutes. So more of the time counts as clearly idle or clearly in use, and what an app takes while in use no longer counts as background.
+
 ## 0.6.1 (unreleased)
 
 - The idle number no longer contains time in which the screen went on or off. It came out about twice too high that way. Such time still counts for the average. From rows recorded before this version only the ones with the screen off nearly all the time count as idle.

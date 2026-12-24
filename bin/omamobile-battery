@@ -52,7 +52,7 @@ import time
 import zlib
 from itertools import zip_longest
 
-VERSION = "0.6.1"
+VERSION = "0.6.2"
 SCHEMA = "omamobile-battery-stats/1"
 TIMELINE_SCHEMA = "omamobile-battery-timeline/1"
 ROOT = os.environ.get("OMB_ROOT", "")
@@ -1760,6 +1760,8 @@ class Accountant:
             w["cap1"] = bb["cap"]
             track_add(w, dt, susp, bb["cap"], (T_SCREEN if on_a else 0) | (T_PLUG if b.get("plug") else 0)
                       | (T_CHARGE if charging else 0), ma_b)
+        if b.get("edge") and ba.get("ua") is not None:
+            bb = dict(bb, ua=ba["ua"])                          # the last reading is of the other state already
         meas_mah = 0.0
         if disch:
             if ba.get("cc") is not None and bb.get("cc") is not None:
@@ -1777,7 +1779,7 @@ class Accountant:
                 w["meas"]["cap_drop"] += drop
                 w["scr"]["on_drop" if on_a else "off_drop"] += drop
         if bb and not plugged:
-            lib("power").measure(w, ba, bb, on_a, on_b, awake, susp)
+            lib("power").measure(w, ba, bb, on_a, on_a if b.get("edge") else on_b, awake, susp)
         scr_key = "on" if on_a else "off"
         w["scr"][scr_key + "_s"] += dt if not on_a else awake
         if on_a and susp:
@@ -2643,12 +2645,16 @@ class Daemon:
         while True:
             on = prev.get("screen")
             every, slept = "SAMPLE_INTERVAL" if on else "SAMPLE_INTERVAL_SCREEN_OFF", 0.0
+            edge = False                                        # seen within one step: the time up to it was all of one state
             while slept < (interval := setting(self.c, every)) and not (self.flush_req or self.stop_req):
                 step = min(5.0, interval - slept)
                 sleep(step)
                 slept += step
                 self.reload()
+                if edge := screen_state(self.src)[0] != on:     # or what is used now would count for the state before
+                    break
             cur = snapshot(self.src)
+            cur["edge"] = edge
             live = set(cur["procs"])
             self.acc.gpu.discover(live)
             gcur = self.acc.gpu.read()
