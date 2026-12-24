@@ -5,6 +5,7 @@
   store.py [HISTORY_FOLDER]     a folder: take over that history instead, compare, print only counts and the names of fields"""
 import importlib.machinery
 import importlib.util
+import json
 import os
 import pathlib
 import sqlite3
@@ -164,6 +165,26 @@ class History(unittest.TestCase):
             with self.assertRaises(sqlite3.OperationalError):
                 ro.execute("DELETE FROM span")
             ro.close()
+
+    def test_old_names(self):
+        """Stored before today's naming rule: shown under today's names everywhere, no number lost, nothing in the file changed."""
+        old = {"chrome-192.0.2.7__page-Default": ["app", 1, 0, 10, 0], S.BROWSER: ["app", 2, 0, 5, 0], "thorium-secret.example__-Default": ["app", 1, 0, 1, 0],
+               "sshd@3-192.0.2.1:22-192.0.2.9:5000": ["system-service", 1, 0, 2, 0], "sshd@4-192.0.2.1:22-192.0.2.9:5001": ["system-service", 1, 0, 3, 0],
+               "wayland-wm@hyprland.desktop": ["session", 1, 0, 4, 0], "a-b__c": ["system", 1, 0, 7, 0]}
+        new = {S.BROWSER: ["app", 4, 0, 16, 0], "sshd": ["system-service", 2, 0, 5, 0], "wayland-wm@hyprland.desktop": ["session", 1, 0, 4, 0], "a-b__c": ["system", 1, 0, 7, 0]}
+        r = dict(self.window(), apps=old)
+        rule, S.no_sites = S.no_sites, lambda r: r              # as a version without the rule wrote it
+        self.s.rollup(r)
+        S.no_sites = rule
+        names = self.s.db.execute("SELECT name FROM label ORDER BY id").fetchall()
+        self.assertEqual(S.rollups(self.s.db)[0]["apps"], new)
+        sys.path.insert(0, str(HERE.parent / "lib"))            # history.py finds store.py beside it
+        page = load("history", HERE.parent / "lib/history.py").Page("day", r["t1"], lambda r: 1.0)
+        page.store(self.s.db)
+        text = json.dumps(page.out(4000))
+        self.assertNotRegex(text, "192[.]0|secret")
+        self.assertEqual({a["name"]: a["sum"]["mAh"] for a in page.out(4000)["apps"] if "mAh" in a["sum"]}, {k: round(v[3] * 290 / 300, 1) for k, v in new.items()})   # off the cable
+        self.assertEqual(self.s.db.execute("SELECT name FROM label ORDER BY id").fetchall(), names)
 
 
 def compare(folder):
