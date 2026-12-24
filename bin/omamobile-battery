@@ -52,7 +52,7 @@ import time
 import zlib
 from itertools import zip_longest
 
-VERSION = "0.6.0"
+VERSION = "0.6.1"
 SCHEMA = "omamobile-battery-stats/1"
 TIMELINE_SCHEMA = "omamobile-battery-timeline/1"
 ROOT = os.environ.get("OMB_ROOT", "")
