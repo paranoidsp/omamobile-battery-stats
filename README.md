@@ -87,7 +87,7 @@ This is meant for a quickshell / Omarchy system-monitor page. Every field is pla
   "cpu_wakeups": [ { "id", "kind", "times", "screen_off" } ],
   "wakeups":    [ { "name", "wakeups", "activations", "active_s", "prevent_suspend_s" } ],
   "suspend":  { "success", "fail" }, "events": [ { "event", "time", "capacity" } ],
-  "profile":  { "name", "path", "how" }, "collector": { "self_cpu_s", "cpu_pct", "running" } }
+  "profile":  { "name", "path", "how", "basis": { component: "measured" | "published" | "estimate" } (not in it: the maker's table) }, "collector": { "self_cpu_s", "cpu_pct", "running" } }
 ```
 
 `pct` is the share of the larger of measured and estimated energy. A rate is `null` until there is enough data for it (30 min for %/h, 10 min for mA).
@@ -98,6 +98,7 @@ What the Battery tab of the system monitor draws. `-H` is the range, `--bucket` 
 
 ```
 { "from", "to", "capacity_mAh", "running", "now": { as in --json, plus "discharging", "flow_mA" (+ = charging) },
+  "basis":  as in --json under "profile",
   "level":  [[time, %, sure]],            sure = 0: worked out from plug events (rollups older than 0.2.0)
   "bands":  { "screen" | "sleep" | "charge": [[from, to, sure]] },
   "parts": [id], "apps": [[id, kind]], "wakes": [name], "users": [[id, kind]],      with --use

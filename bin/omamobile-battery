@@ -506,6 +506,7 @@ class Profile:
         self.items = data.get("items", {})
         self.arrays = data.get("arrays", {})
         self.name = data.get("name", "?")
+        self.basis = data.get("basis", {})           # part -> measured, published or estimate; not in it: the maker's table
         cores = self.arrays.get("cpu.clusters.cores") or []
         self.clusters = []
         for i, n in enumerate(cores):
@@ -591,15 +592,25 @@ class Sources:
                 if os.path.exists(cand + "/runtime_active_time"):
                     self.gpu_rpm = cand
                     break
-        self.wifi = [d for d in sorted(glob.glob(P("/sys/class/net/*"))) if fnmatch_any(os.path.basename(d), c["WIFI_IFACES"])]
-        self.cell = [d for d in sorted(glob.glob(P("/sys/class/net/*"))) if fnmatch_any(os.path.basename(d), c["CELL_IFACES"])]
+        self.c, self.born, self.looked = c, time.monotonic(), 0
+        self.look()
+        self.wakeup = P("/sys/class/wakeup")
+
+    def look(self):
+        """What comes after the start: the recorder runs before Wi-Fi, the modem, Bluetooth and the sound card are there. The network
+        at every sample, the rest once a minute at first, then every 5 minutes."""
+        nets = sorted(glob.glob(P("/sys/class/net/*")))
+        self.wifi, self.cell = ([d for d in nets if fnmatch_any(os.path.basename(d), self.c[k])] for k in ("WIFI_IFACES", "CELL_IFACES"))
+        now = time.monotonic()
+        if self.looked and now - self.looked < (60 if now - self.born < 900 else 300):
+            return
+        self.looked = now
         self.bt_rfkill = [d for d in glob.glob(P("/sys/class/rfkill/rfkill*")) if rd(d + "/type") == "bluetooth"]
         self.bt_hci = sorted(glob.glob(P("/sys/class/bluetooth/hci*")))
         self.modem = [d for d in glob.glob(P("/sys/class/remoteproc/remoteproc*"))
                       if any(k in (rd(d + "/name") or "") for k in ("modem", "mpss"))]
         self.pcm = sorted(glob.glob(P("/proc/asound/card*/pcm*p/sub*/status")))
         self.flash = [d for d in glob.glob(P("/sys/class/leds/*")) if any(k in os.path.basename(d) for k in ("flash", "torch"))]
-        self.wakeup = P("/sys/class/wakeup")
 
 
 def read_stat_cpus():
@@ -732,6 +743,7 @@ def screen_state(src):
 
 
 def snapshot(src):
+    src.look()
     wall, mono, boot = clocks()
     ids = {}
     s = {"wall": wall, "mono": mono, "boot": boot, "cpus": read_stat_cpus(),
@@ -750,7 +762,9 @@ def snapshot(src):
     if src.gpu_rpm:
         s["gpu_act_ms"] = rdi(src.gpu_rpm + "/runtime_active_time")
     s["wifi"] = net_counts(src.wifi)
-    s["cell"] = net_counts(src.cell)
+    # mobile data passes one interface on top of another; the one that carries most has all of it
+    s["cell"] = dict(max((net_counts([d]) for d in src.cell), key=lambda n: n["bytes"], default=net_counts([])),
+                     up=net_counts(src.cell)["up"])
     s["modem_on"] = any(rd(d + "/state") == "running" for d in src.modem)
     s["bt_on"] = bool(src.bt_hci) and bool(src.bt_rfkill) and all(
         rd(d + "/soft") == "0" and rd(d + "/hard") == "0" for d in src.bt_rfkill)
@@ -3236,7 +3250,7 @@ def report(c, hours=None, since=None, top=10):
             "avg_brightness": round(sc.get("bright_s", 0) / sc["on_s"], 2) if sc.get("on_s") else None},
         "components": comps, "apps": apps, "network": net, "cpu_wakeups": cpuwake, "wakeups": wakes,
         "suspend": tot["susp"], "events": sessions,
-        "profile": {"name": prof.name, "path": ppath, "how": how},
+        "profile": {"name": prof.name, "path": ppath, "how": how, "basis": prof.basis},
         "collector": {"self_cpu_s": round(tot["self_cpu_s"], 2),
                       "cpu_pct": round(100.0 * tot["self_cpu_s"] / span, 3) if span else None,
                       "running": bool(live and os.path.exists(P("/proc/%s" % live.get("pid"))))},
@@ -3441,7 +3455,7 @@ def timeline(c, hours=24.0, bucket=0, before=0.0, top=40, use=False):
                          round(r.get("scr", {}).get("on_s", 0))])
     evs = [[e[0], e[1], e[2]] for r in rows for e in r.get("events", []) if e[1] >= start]
     return {"schema": TIMELINE_SCHEMA, "version": VERSION, "generated": int(end), "from": int(start), "to": int(end),
-            "capacity_mAh": prof.capacity(), "now": now,
+            "capacity_mAh": prof.capacity(), "now": now, "basis": prof.basis,
             "running": bool(live and os.path.exists(P("/proc/%s" % live.get("pid")))),
             "level": [x for x in lv if x[0] >= start - 3600], "bands": bands(rows), "events": evs,
             "parts": parts, "apps": apps, "wakes": wakes, "users": users, "buckets": out, "before": prev,

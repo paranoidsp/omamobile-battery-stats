@@ -26,8 +26,13 @@
    ]
   ],
   "how": "image-dir img",
+  "measured": "cpu.awake: a 7T at rest, awake, screen off, Wi-Fi and SIM connected, draws 205 to 230 mA by its own gauge (December 2026); wifi.on is counted apart. The stock file says 8.",
   "added": "omamobile.* keys are not in the stock file. omamobile.gpu.active is an ESTIMATE (Adreno 640 at its top devfreq step, ~1.7 W at 3.85 V, scaled linearly with frequency), not a measurement: validate with 'omamobile-battery' unaccounted vs fuel gauge under a GPU load (docs in README).",
   "partition": "odm_a /overlay/OdmOverlay-framework-res.apk (static RRO, priority 1004, targets android)"
+ },
+ "basis": {
+  "cpu_awake": "measured",
+  "gpu": "estimate"
  },
  "items": {
   "none": 0,
@@ -46,7 +51,7 @@
   "radio.scanning": 1,
   "gps.on": 32,
   "cpu.idle": 5,
-  "cpu.awake": 8,
+  "cpu.awake": 210,
   "battery.capacity": 3800,
   "omamobile.gpu.active": 450
  },
