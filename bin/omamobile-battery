@@ -48,8 +48,9 @@ import struct
 import sys
 import time
 import zlib
+from itertools import zip_longest
 
-VERSION = "0.5.3"
+VERSION = "0.5.4"
 SCHEMA = "omamobile-battery-stats/1"
 TIMELINE_SCHEMA = "omamobile-battery-timeline/1"
 ROOT = os.environ.get("OMB_ROOT", "")
@@ -843,13 +844,40 @@ class WebApps:
         return None
 
 
+SITES = ("web:", "chrome-app:")
+PLAIN = set()
+
+
+def as_today(kind, name):
+    """(kind, name) as it would be recorded now. Before 0.4.1 a web app's window or site was named by its address, before 0.4.0
+    a service with its instance, which for a login over SSH is both addresses."""
+    if name.startswith(SITES) or kind == "app" and SITE_WINDOW.fullmatch(name):
+        return "app", BROWSER
+    if "@" in name and not re.fullmatch(r"[^@]+@[A-Za-z][A-Za-z0-9_-]*\.desktop", name):
+        name = name.split("@", 1)[0] or "service"
+    return kind, name
+
+
+def old_names(d):
+    """The names in one part of a row that are called something else today. PLAIN: those that need no second look."""
+    out = []
+    for k in d.keys() - PLAIN:
+        if as_today(d[k][0], k)[1] != k:
+            out.append(k)
+        elif as_today("app", k)[1] == k:
+            PLAIN.add(k)
+    return out
+
+
 def no_sites(r):
-    """Rows from before 0.4.1 named the sites of web apps: they count as the browser"""
+    """Old rows under today's names; what then has the same name is added up. The same rule is in lib/store.py."""
     for part in ("apps", "net", "cpuwake"):
-        d = r.get(part)
-        for k in [k for k in d or () if k.startswith(("web:", "chrome-app:"))]:
-            v, old = d.pop(k), d.get(BROWSER)
-            d[BROWSER] = v if not old else [old[0]] + [a + b for a, b in zip(old[1:], v[1:], strict=False)]
+        d = r.get(part) or {}
+        for k in old_names(d):
+            v = d.pop(k)
+            kind, name = as_today(v[0], k)
+            old = d.get(name)
+            d[name] = [old[0], *(a + b for a, b in zip_longest(old[1:], v[1:], fillvalue=0))] if old else [kind, *v[1:]]
     return r
 
 
@@ -2725,7 +2753,7 @@ def read_rows(path, since_ts=0, ordered=False, strict=False):
                 try:
                     r = json.loads(line)
                     if r["t1"] >= since_ts and r["t0"] <= r["t1"]:
-                        rows.append(no_sites(r) if '"web:' in line or '"chrome-app:' in line else r)
+                        rows.append(no_sites(r))
                 except (ValueError, KeyError, TypeError):
                     continue
     except OSError as e:

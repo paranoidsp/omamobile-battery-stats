@@ -384,6 +384,10 @@ ok([wa_.label(["chromium", x]) for x in ("--app=https://tunes.example", "--app-i
    == ["Tunes", "Board", omb.BROWSER, None], "an installed web app has its name, any other page is the browser")
 old_ = omb.no_sites({"apps": {"web:a.example": ["app", 1, 2, 3], omb.BROWSER: ["app", 1, 1, 1], "x": ["app", 9, 9, 9]}, "net": {"chrome-app:q": ["app", 5]}})
 ok(old_ == {"apps": {omb.BROWSER: ["app", 2, 3, 4], "x": ["app", 9, 9, 9]}, "net": {omb.BROWSER: ["app", 5]}}, "old rows lose the sites, not the numbers")
+names_ = ["chrome-192.0.2.7__page-Default", "brave-a.example__-Default", "sshd@3-192.0.2.1:22-192.0.2.9:5000", "wayland-wm@hyprland.desktop", "foot", "@", "web:a", "a-b__c"]
+ok([omb.as_today(k, n) for k in ("app", "system") for n in names_] == [omb.lib("store").as_today(k, n) for k in ("app", "system") for n in names_]
+   and omb.as_today("app", names_[0]) == ("app", omb.BROWSER) and omb.as_today("system-service", names_[2])[1] == "sshd"
+   and omb.SITE_WINDOW == omb.lib("store").SITE_WINDOW, "the files and the store have the same rule for old names")
 
 
 class Labels_:

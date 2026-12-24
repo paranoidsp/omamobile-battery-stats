@@ -3,6 +3,10 @@
 What changes for someone using the phone, newest first. A version is what `pacman -Q` shows (without the
 final `-1`). Features raise the middle number, fixes the last.
 
+## 0.5.4 (unreleased)
+
+- Rows from before 0.4.1 could still show the address of a web app's window in the lists of the Battery and History pages. They count as the browser now, and an old login over SSH shows as "sshd", without addresses. Every number stays.
+
 ## 0.5.3 (unreleased)
 
 - Settings > Power & Battery > "Send history to your computer": there only when the phone's profile names a computer that fetches the history. Off, nothing leaves the phone. Apps go by name, a web page always counts as the browser.
