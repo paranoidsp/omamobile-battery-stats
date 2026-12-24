@@ -11,6 +11,8 @@
                                  the battery page's data (JSON): level, screen / sleep / charging, and
                                  what used power in every bucket (0 = as recorded);
                                  --use: with the network use and wake-ups per app
+  omamobile-battery power                 the watts on the battery page (JSON): idle, on average, by state and
+                                 by day, from what the gauge measured
   omamobile-battery charges [-H HOURS] [--json]
                                  every charge: levels, time, charger; --json has the whole curve
   omamobile-battery accuracy [-H HOURS] [--json]
@@ -50,7 +52,7 @@ import time
 import zlib
 from itertools import zip_longest
 
-VERSION = "0.5.4"
+VERSION = "0.6.0"
 SCHEMA = "omamobile-battery-stats/1"
 TIMELINE_SCHEMA = "omamobile-battery-timeline/1"
 ROOT = os.environ.get("OMB_ROOT", "")
@@ -68,7 +70,8 @@ def lib(name):
     """store, modules or history: from beside this program when it runs from its source, else from where they are installed"""
     import importlib
     here = os.path.join(os.path.dirname(os.path.realpath(__file__)), "../lib")
-    folder = here if os.path.exists(here + "/store.py") else re.sub(r"share/(?=omamobile-battery-stats$)", "lib/", SHARE)
+    folder = next((x for x in (here, here + "/omamobile-battery-stats") if os.path.exists(x + "/store.py")),
+                  re.sub(r"share/(?=omamobile-battery-stats$)", "lib/", SHARE))
     if folder not in sys.path:
         sys.path.insert(0, folder)
         sys.dont_write_bytecode = True           # the daemon is root: no __pycache__ in /usr/lib
@@ -737,6 +740,7 @@ def snapshot(src):
     if b:
         s["bat"] = {"cap": rdi(b + "/capacity"), "status": rd(b + "/status"), "ua": rdi(b + "/current_now"),
                     "uv": rdi(b + "/voltage_now"), "temp": rdi(b + "/temp"), "cc": rdi(b + "/charge_counter"),
+                    "cn": rdi(b + "/charge_now"),
                     "full": rdi(b + "/charge_full") or rdi(b + "/charge_full_design")}
     s["plug"] = any(rd(d + "/online") == "1" for d in src.chargers)
     s["screen"], s["bright"] = screen_state(src)
@@ -1425,7 +1429,7 @@ def new_window(t):
                     "bright_s": 0.0},
             "meas": {"int_mAh": 0.0, "cc_mAh": None, "cap_drop": 0},
             "comp": {}, "comp_s": {}, "apps": {}, "net": {}, "cpuwake": {}, "front": {}, "seen": [0, 0], "wake": {}, "susp": {},
-            "events": [], "self_cpu_s": 0.0, "dis_s": 0.0, "chg_s": 0.0, "chg_mAh": 0.0, "trk": []}
+            "events": [], "self_cpu_s": 0.0, "dis_s": 0.0, "chg_s": 0.0, "chg_mAh": 0.0, "trk": [], "pw": {}}
 
 
 def add(d, k, v):
@@ -1758,6 +1762,8 @@ class Accountant:
                 drop = ba["cap"] - bb["cap"]
                 w["meas"]["cap_drop"] += drop
                 w["scr"]["on_drop" if on_a else "off_drop"] += drop
+        if bb and not plugged:
+            lib("power").measure(w, ba, bb, on_a, awake, susp)
         scr_key = "on" if on_a else "off"
         w["scr"][scr_key + "_s"] += dt if not on_a else awake
         if on_a and susp:
@@ -1806,6 +1812,9 @@ def compact(w, c):
     for k in ("awake_s", "susp_s", "plug_s", "self_cpu_s", "dis_s", "chg_s", "chg_mAh"):
         r[k] = round(w[k], 2)
     r["trk"] = [[int(e[0]), int(round(e[1])), e[2], e[3], None if e[4] is None else int(round(e[4]))] for e in w["trk"]]
+    r["pw"] = {k: [round(x, 1) for x in v] for k, v in w.get("pw", {}).items()}
+    if not r["pw"]:
+        del r["pw"]                                  # all of it on the cable
     r["scr"] = {k: round(v, 3) if isinstance(v, float) else v for k, v in w["scr"].items()}
     r["meas"] = {k: (round(v, 3) if isinstance(v, float) else v) for k, v in w["meas"].items()}
     r["comp"] = {k: round(v, 4) for k, v in w["comp"].items() if v > 0}
@@ -3108,6 +3117,7 @@ def merge(rows):
         for k, v in r.get("susp", {}).items():
             tot["susp"][k] = tot["susp"].get(k, 0) + v
         tot["events"] += r.get("events", [])
+        lib("power").merge(tot["pw"], r.get("pw", {}))
     return tot
 
 
@@ -3436,6 +3446,17 @@ def timeline(c, hours=24.0, bucket=0, before=0.0, top=40, use=False):
             "level": [x for x in lv if x[0] >= start - 3600], "bands": bands(rows), "events": evs,
             "parts": parts, "apps": apps, "wakes": wakes, "users": users, "buckets": out, "before": prev,
             "per_app": [((live or {}).get("per_app") or {}).get(key, {}).get("state", "") for key in SWITCHES]}
+
+
+def power_page(c, days=30):
+    """Idle and average draw in watts, by day and by state, from what the gauge measured"""
+    prof, _path, _how = load_profile(c)
+    full, now, power = (prof.capacity() or 0) * load_tuning(c, Sources(c), prof.capacity())["cap_out"], clocks()[0], lib("power")
+    out = power.power(load_rollups(c, now - days * 86400)[0], now, full, power.releases(P("/var/log/pacman.log")), days)
+    n = battery_now(c)
+    live = n and not n["plugged"] and n["current_mA"] is not None and n["voltage_V"] is not None
+    out.update(version=VERSION, now_W=round(abs(n["current_mA"]) * n["voltage_V"] / 1000, 2) if live else None)
+    return out
 
 
 def history_page(c, rng):
@@ -3854,6 +3875,9 @@ def main(argv):
     if cmd == "history":                         # what the History page shows
         rng = rest[0] if rest and rest[0] in ("day", "week", "month") else "day"
         print(json.dumps(history_page(c, rng), separators=(",", ":")))
+        return 0
+    if cmd == "power":                           # the watts on the Battery page
+        print(json.dumps(power_page(c), separators=(",", ":")))
         return 0
     hours, since, top, js = None, None, 10, False
     bucket, before = 0, 0.0
