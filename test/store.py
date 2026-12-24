@@ -56,6 +56,7 @@ class History(unittest.TestCase):
         w["comp"], w["comp_s"], w["susp"] = {"cpu": 1.5}, {"screen": 100.0}, {"success": 2, "fail": 0}
         w["apps"] = {"foot": ["app", 1.5, 0.25, 0.5, 0.5], "rtkit": ["system-service", 0.0, 0.0, 0.0, 0.0]}
         w["net"] = {"foot": ["app", 5000, 6000, 0, 7000, 0, 0], "tailscaled": ["system-service", 0, 90000, 1000, 0, 0, 0]}
+        w["pw"] = {"on": [100.0, 180.5, 100.0], "sleep": [100.0, 3.5, 0.0], "v": [390.0, 100.0]}
         w["cpuwake"], w["wake"] = {"foot": ["app", 40, 12]}, {"rtc": [1, 2, 30, 0]}
         return dict(B.compact(w, B.DEFAULTS), boot="abcd1234", profile="made up")
 
