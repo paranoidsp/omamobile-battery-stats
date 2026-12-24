@@ -1777,7 +1777,7 @@ class Accountant:
                 w["meas"]["cap_drop"] += drop
                 w["scr"]["on_drop" if on_a else "off_drop"] += drop
         if bb and not plugged:
-            lib("power").measure(w, ba, bb, on_a, awake, susp)
+            lib("power").measure(w, ba, bb, on_a, on_b, awake, susp)
         scr_key = "on" if on_a else "off"
         w["scr"][scr_key + "_s"] += dt if not on_a else awake
         if on_a and susp:

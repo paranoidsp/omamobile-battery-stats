@@ -2,17 +2,22 @@
 """Watts, as the battery's gauge measured them: idle, on average, and by state. `omamobile-battery power` for the Battery page.
 
 Only time off the cable counts. Awake it is current x voltage at each reading. Asleep nothing can be read: there it is the charge that
-was gone after it, by the gauge's counter, or from the whole percents once enough of them went. Nothing here comes from the estimate of
-what each part uses; None means that there isn't enough to say it.
+was gone after it, from the whole percents once enough of them went, or by a counter where the gauge has one (OnePlus 7 and 7T: no).
+Nothing here comes from the estimate of what each part uses; None means that there isn't enough to say it.
 
-A rollup has it as "pw": {"on" (screen on), "off" (screen off, awake), "sleep": [seconds, mWh, seconds that were measured],
-"v": [volts x seconds, seconds]}. Rows from before have the currents of each stretch; their voltage goes by the level.
+A rollup has it as "pw": {"on" (screen on), "off" (screen off, awake), "sleep", "mix": [seconds, mWh, seconds that were measured],
+"v": [volts x seconds, seconds]}. "mix" is the time between two readings in which the screen went on or off: it counts for the average,
+but it is neither one nor the other, least of all idle. Before 0.6.1 it went to the state it began in. So of those rows only the ones
+that were dark as good as all the time count as idle. Rows from before 0.6 have the currents of each stretch; their voltage goes by the
+level.
 """
 import datetime
 import re
 
 SCHEMA = "omamobile-battery-power/1"
-STATES = ("on", "off", "sleep")
+STATES = ("on", "off", "sleep", "mix")
+IDLE = ("off", "sleep")
+DARK = 0.05                                  # a row from before 0.6.1 is idle with the screen on for less of it than this
 SCREEN, PLUG, ASLEEP = 1, 2, 8               # flags of a track entry, as in the recorder
 LEAST, LEAST_IDLE, LEAST_DROP = 600, 1800, 3   # seconds for a number; for an idle one; percents where only those are known
 # volts by level under the load of a phone in use, as measured on the OnePlus 7T
@@ -28,14 +33,15 @@ def volts(level):
     return VOLTS[-1][1]
 
 
-def measure(w, a, b, on, awake, asleep):
+def measure(w, a, b, on_a, on_b, awake, asleep):
     """The time between two readings of the gauge, off the cable, into window w. a, b: ua, uv, cn (counter, uAh)."""
     pw = w.setdefault("pw", {})
+    pw.setdefault("mix", [0.0, 0.0, 0.0])                        # also when there is none: it says that it was looked for
     uv = [x["uv"] for x in (a, b) if x.get("uv")]
     v = sum(uv) / len(uv) / 1e6 if uv else None
     known = v is not None and a.get("ua") is not None and b.get("ua") is not None
     mwh = (abs(a["ua"]) + abs(b["ua"])) / 2000.0 * v * awake / 3600.0 if known else 0.0
-    put(pw, "on" if on else "off", awake, mwh, awake if known else 0.0)
+    put(pw, "mix" if bool(on_a) != bool(on_b) else "on" if on_a else "off", awake, mwh, awake if known else 0.0)
     if asleep > 0:
         gone = (a["cn"] - b["cn"]) / 1000.0 if a.get("cn") and b.get("cn") else None
         # the counter is set anew now and then: then it says nothing about this time
@@ -117,7 +123,12 @@ def off_cable(r):
                     put(pw, k, scr[k + "_s"], scr.get(k + "_mAh", 0) * v, scr[k + "_s"])
                     drop[k] = scr.get(k + "_drop", 0)
             put(pw, "v", v * r.get("awake_s", 0), r.get("awake_s", 0))
-    return (r.get("pw") or pw), drop, last
+    pw = dict(r.get("pw") or pw)
+    if "mix" not in pw and r.get("scr", {}).get("on_s", 0) > DARK * (r.get("awake_s", 0) + r.get("susp_s", 0)):
+        for x in (pw, drop):
+            if "off" in x:
+                x["mix"] = x.pop("off")
+    return pw, drop, last
 
 
 def releases(path):
@@ -157,20 +168,24 @@ def power(rows, now, full, names=(), days=30):
             runs[-1].add(r, (pw, drop))
             for table, key in ((by_day, day_of(r["t1"] - 1)), (by_hour, (r["t1"] - 1) // 3600)):
                 table.setdefault(key, Sum()).add(r, (pw, drop))
-    idle = ("off", "sleep")
+    def lasts(x, w):
+        """hours that 100 % are at w watts"""
+        v = x.pw["v"][0] / x.pw["v"][1] if x.pw.get("v") else volts(None)
+        return round(full * v / 1000.0 / w, 1) if full and w else None
+
     since = next((x for x in reversed(runs) if x.secs() >= LEAST), None)
     out = {"schema": SCHEMA, "generated": int(now), "since": None, "idle": None, "best": None, "worst": None, "days": []}
     if since:
         out["since"] = dict(since.out(full), W=num(since.watts(full)), s=round(since.secs()), t0=since.t0, t1=since.t1,
-                            running=since is runs[-1] and not fresh)
+                            running=since is runs[-1] and not fresh,
+                            lasts_h=lasts(since, since.watts(full)))
     for kind, x in [("since", since)] * bool(since) + [("day", by_day[d]) for d in sorted(by_day, reverse=True)]:
-        w = x.watts(full, idle, LEAST_IDLE)
+        w = x.watts(full, IDLE, LEAST_IDLE)
         if w is not None:
-            v = x.pw["v"][0] / x.pw["v"][1] if x.pw.get("v") else volts(None)
-            out["idle"] = {"W": num(w), "s": round(x.secs(idle)), "t0": x.t0, "t1": x.t1, "of": kind,
-                           "lasts_h": round(full * v / 1000.0 / w, 1) if full and w > 0 else None}
+            out["idle"] = {"W": num(w), "s": round(x.secs(IDLE)), "t0": x.t0, "t1": x.t1, "of": kind,
+                           "lasts_h": lasts(x, w)}
             break
-    hours = [(x.watts(full, idle, LEAST_IDLE), h * 3600, round(x.secs(idle))) for h, x in by_hour.items()]
+    hours = [(x.watts(full, IDLE, LEAST_IDLE), h * 3600, round(x.secs(IDLE))) for h, x in by_hour.items()]
     hours = sorted(x for x in hours if x[0] is not None)
     if len(hours) > 1:
         out["best"], out["worst"] = ({"W": num(w), "t0": t, "s": s} for w, t, s in (hours[0], hours[-1]))
@@ -180,6 +195,6 @@ def power(rows, now, full, names=(), days=30):
         x = by_day[d]
         end = day_of(d + 90000)
         ran = [n for i, (t, n) in enumerate(names) if t < end and (i + 1 == len(names) or names[i + 1][0] > d)]
-        out["days"].append({"t0": d, "idle": num(x.watts(full, idle, LEAST_IDLE)), "avg": num(x.watts(full, least=LEAST_IDLE)),
-                            "idle_s": round(x.secs(idle)), "s": round(x.secs()), "releases": list(dict.fromkeys(ran))})
+        out["days"].append({"t0": d, "idle": num(x.watts(full, IDLE, LEAST_IDLE)), "avg": num(x.watts(full, least=LEAST_IDLE)),
+                            "idle_s": round(x.secs(IDLE)), "s": round(x.secs()), "releases": list(dict.fromkeys(ran))})
     return out

@@ -26,7 +26,7 @@ def gauge(ma, cn=None, uv=4_000_000):
 def new(t, secs, on=False, ma=250, asleep=0, gone=None):
     """A row as it is written now, from one reading at each end."""
     w = {"t0": t, "t1": t + secs, "awake_s": secs - asleep, "susp_s": asleep, "plug_s": 0}
-    W.measure(w, gauge(ma, 3000), gauge(ma, None if gone is None else 3000 - gone), on, secs - asleep, asleep)
+    W.measure(w, gauge(ma, 3000), gauge(ma, None if gone is None else 3000 - gone), on, on, secs - asleep, asleep)
     return w
 
 
@@ -65,6 +65,28 @@ class Power(unittest.TestCase):
         self.assertEqual((d["since"]["t0"], d["since"]["s"], d["days"][0]["s"]), (DAY0 + 3 * HOUR, 3600, 7200))
         self.assertEqual(d["idle"]["of"], "day")                                # none since then: the day has it
         self.assertFalse(run(rows[:2])["since"]["running"])
+
+    def test_a_change_of_the_screen_isnt_idle(self):
+        w = new(DAY0, HOUR)                                                    # 1 W for an hour, then someone looks at it
+        W.measure(w, gauge(250), gauge(1000), False, True, 120, 0)
+        W.measure(w, gauge(1000), gauge(1000), True, True, 600, 0)
+        w["t1"] += 720
+        w["awake_s"] += 720
+        w["scr"] = {"on_s": 600}
+        d = run([w])
+        self.assertEqual((d["idle"]["W"], d["idle"]["s"], d["since"]["s"], d["since"]["mix"]["s"]), (1.0, 3600, 4320, 120))
+        # hours merged from dark rows and rows in use keep that; the average has all of it
+        self.assertAlmostEqual(d["since"]["W"], (1.0 * 3600 + 2.5 * 120 + 4.0 * 600) / 4320, 3)
+        before = dict(w, pw={k: v for k, v in w["pw"].items() if k != "mix"})      # from 0.6.0: can't be told apart
+        self.assertIsNone(run([before])["idle"])
+        self.assertEqual(run([before])["since"]["off"]["s"], 0)
+
+    def test_older_rows_only_when_dark(self):
+        used = [dict(old(DAY0 + i * 900, 900, 0, -400), scr={"on_s": 90}) for i in range(4)]
+        dark = [dict(old(DAY0 + HOUR + i * 900, 900, 0, -220), scr={"on_s": 30}) for i in range(4)]
+        self.assertIsNone(run(used)["idle"])
+        self.assertAlmostEqual(run(used + dark)["idle"]["W"], 0.22 * W.volts(80), 3)
+        self.assertGreater(run(used + dark)["since"]["W"], 0.3 * W.volts(80))
 
     def test_too_little(self):
         d = run([new(DAY0, 300)])
