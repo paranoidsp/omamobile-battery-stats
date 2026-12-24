@@ -34,7 +34,7 @@ It is device-agnostic. Per-device power profiles live in `share/profiles/<dt-com
 
 **What is counted.** Per app: bytes in and out, apart for Wi-Fi, mobile data and "other" (VPN, cable), and how often it took a processor core out of idle, apart for the screen being off. `omamobile-battery network` and `omamobile-battery wakeups` show it.
 
-**What is not.** No contents, no addresses, no times of single packets: the kernel programs keep only sums. Pages of the web count for the browser, never by their address. Of a service with an instance (`name@instance.service`) only the name is kept (and a desktop file's, as in `wayland-wm@hyprland.desktop`), because systemd can put addresses there. The recorder sends nothing anywhere; the counts lie next to the rest of the history on this phone.
+**What is not.** No contents, no addresses, no times of single packets: the kernel programs keep only sums. Pages of the web count for the browser, never by their address. Of a service with an instance (`name@instance.service`) only the name is kept (and a desktop file's, as in `wayland-wm@hyprland.desktop`), because systemd can put addresses there. The recorder sends nothing anywhere; the counts lie next to the rest of the history on this phone. A computer of your own can fetch the history, if the phone's profile names one (`TO=` and `SEND=on` in `/etc/omamobile/history-export.conf`); the switch for it is Settings > Power & Battery > "Send history to your computer", or `sudo omamobile-battery config send off`. Whatever fetches it must ask `omamobile-battery config send` or read both files first.
 
 - What stays inside the phone (`lo`) doesn't count.
 - Data through a VPN shows twice on purpose: as "other" for the app, and as Wi-Fi or mobile for the VPN's own service (`tailscaled`), which is what really left the phone. Only the latter uses the radio's power.
@@ -171,6 +171,7 @@ Older trackers (`battery-care.service` with `mobile-os-battery`, or `omamobile-s
 /usr/share/omamobile-battery-stats/profiles/*.json      power profiles by DT compatible
 /etc/omamobile/battery-stats.conf                        settings (all optional)
 /etc/omamobile/battery-stats.settings.conf               what the Settings app changed (omamobile-battery config get, set, reset)
+/etc/omamobile/history-export.conf, history-export.settings.conf  whether a computer of yours may fetch the history: from the profile, and from Settings, which wins
 /var/lib/mobile-os/battery-stats/rollups.jsonl          the last 7 days in full detail (0644)
 /var/lib/mobile-os/battery-stats/history.jsonl, days.jsonl  a year by the hour, and by the day
 /var/lib/mobile-os/battery-stats/history.db               all of it once more, with what lib/modules.py measures and the time each app was in front

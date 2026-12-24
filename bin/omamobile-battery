@@ -18,7 +18,7 @@
   omamobile-battery status                daemon, profile, data files, measured overhead
   omamobile-battery tune [--dry-run | --reset]
                                  learn from past charges and use (a timer does it every two days)
-  omamobile-battery config get | set NAME VALUE | reset NAME
+  omamobile-battery config get | set NAME VALUE | reset NAME | send [on|off]
                                  how much is kept and how often it measures (JSON), as in the Settings app
   omamobile-battery flush                 ask the daemon to write its RAM window to disk now
   omamobile-battery daemon                the collector (omamobile-battery-stats.service)
@@ -49,7 +49,7 @@ import sys
 import time
 import zlib
 
-VERSION = "0.5.2"
+VERSION = "0.5.3"
 SCHEMA = "omamobile-battery-stats/1"
 TIMELINE_SCHEMA = "omamobile-battery-timeline/1"
 ROOT = os.environ.get("OMB_ROOT", "")
@@ -57,6 +57,9 @@ SHARE = os.environ.get("OMB_SHARE", "/usr/share/omamobile-battery-stats")
 CONF_PATH = os.environ.get("OMB_CONF", "/etc/omamobile/battery-stats.conf")
 # what the Settings app changed, and only that; read after CONF_PATH, which belongs to the package
 USER_CONF_PATH = re.sub(r"\.conf$", "", CONF_PATH) + ".settings.conf"
+# whether another computer may fetch the history: TO= and SEND= from the phone's profile, SEND= from the Settings app
+SEND_PATH = os.path.join(os.path.dirname(CONF_PATH), "history-export.conf")
+USER_SEND_PATH = os.path.join(os.path.dirname(CONF_PATH), "history-export.settings.conf")
 HZ = os.sysconf("SC_CLK_TCK")
 
 
@@ -3685,8 +3688,32 @@ def cmd_profile(c, args):
     return 0
 
 
+def cmd_send(args):
+    """config send [on|off]: may the computer named in the phone's profile fetch the history? Nothing is sent from here; whoever
+    fetches it reads these two files. Without a TO= there is nobody to ask for it, and Settings has no such row."""
+    now = dict(read_conf(SEND_PATH), **read_conf(USER_SEND_PATH))
+    if not args:
+        known = bool(now.get("TO"))
+        print(json.dumps({"available": known, "send": known and now.get("SEND") == "on"}, separators=(",", ":")))
+        return 0
+    if len(args) != 1 or args[0] not in ("on", "off"):
+        print("usage: omamobile-battery config send [on|off]", file=sys.stderr)
+        return 2
+    if args[0] == "on" and not now.get("TO"):
+        print("no computer to send it to: %s has no TO=" % SEND_PATH, file=sys.stderr)
+        return 2
+    try:                                         # an off is always written down: a profile that comes later must not undo it
+        replace_file(USER_SEND_PATH, ["# Written by the Settings app; wins over history-export.conf\n", "SEND=%s\n" % args[0]])
+    except OSError as e:
+        print("cannot save the setting: %s" % e, file=sys.stderr)
+        return 1
+    return 0
+
+
 def cmd_config(c, args):
     """config get | config set NAME VALUE | config reset NAME: the settings with a range, for the Settings app."""
+    if args[:1] == ["send"]:
+        return cmd_send(args[1:])
     names = {v[0]: k for k, v in RANGES.items()}
     switches = {v: k for k, v in SWITCHES.items()}
     user = {k: v for k, v in read_conf(USER_CONF_PATH).items() if k in RANGES or k in SWITCHES}

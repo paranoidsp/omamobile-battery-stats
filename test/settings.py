@@ -31,6 +31,29 @@ with open("share/settings.d/50-battery-history.toml", "rb") as f:
 with open("share/settings-root.d/50-battery-history.conf") as f:
     actions = {x.split()[0]: x.split() for x in f if x.strip() and not x.startswith("#")}
 ok(actions.pop("battery_history_delete", [])[1:] == ["yes", "/usr/bin/omamobile-battery", "history", "delete", "--yes"], "deleting is asked for in Settings itself")
+send, action = rows.pop("battery.history_send"), actions.pop("battery_history_send", [])
+ok(action[1:] == ["(on|off)", "/usr/bin/omamobile-battery", "config", "send", "{value}"] and send["set"][1] == "battery_history_send"
+   and send["get"] == send["requires"] == ["/usr/bin/omamobile-battery", "config", "send"] and send["default"] is send["enforce"] is False,
+   "sending: a row and a root action of its own, off unless it was chosen")
+with tempfile.TemporaryDirectory() as t:
+    env = dict(os.environ, OMB_ROOT=t, OMB_CONF=t + "/battery-stats.conf")
+
+    def sending(*args):
+        p = subprocess.run([sys.executable, "-B", "bin/omamobile-battery", "config", "send", *args], capture_output=True, text=True, env=env, timeout=60)
+        return p.returncode if args else tuple(json.loads(p.stdout)[k] for k in ("available", "send"))
+
+    def profile(text):
+        with open(t + "/history-export.conf", "w") as f:
+            f.write(text)
+    ok(sending() == (False, False) and sending("on") == 2 and not os.listdir(t), "sending: no computer in the profile, no row, and it can't be turned on")
+    profile("TO=desk\nSEND=on\n")
+    ok(sending() == (True, True) and sending("off") == 0 and sending() == (True, False), "sending: Settings wins over the profile")
+    ok(os.stat(t + "/history-export.settings.conf").st_mode & 0o444 == 0o444, "sending: whoever fetches the history can read the switch")
+    profile("TO=desk\nSEND=off\n")
+    ok(sending("on") == 0 and sending() == (True, True) and sending("maybe") == 2, "sending: on, though the profile says off")
+    profile("")
+    ok(sending() == (False, False), "sending: a profile without a computer ends it")
+    ok(sending("off") == 0, "sending: off can always be chosen")
 ok(len(rows) == len(actions) == 6, "six rows, six root actions")
 for sid, s in rows.items():
     name, regex, *command = actions[s["set"][1]]
