@@ -3,6 +3,13 @@
 What changes for someone using the phone, newest first. A version is what `pacman -Q` shows (without the
 final `-1`). Features raise the middle number, fixes the last.
 
+## 0.6.0 (unreleased)
+
+- `omamobile-battery power`: how many watts the phone takes, as the battery's gauge measured it: idle (screen off), on average since the last charge, now, and with the screen on, off or asleep; also by day, and the best and worst idle hour. For the Battery page. Time on the cable doesn't count, and where too little was measured it says so instead of a number.
+- What sleep takes is measured now, with the gauge's counter.
+- Wi-Fi, mobile data, Bluetooth and sound count again: the parts stayed at zero when the recorder had started before them, which was nearly always.
+- OnePlus 7T: "awake, doing nothing" counts what the phone really takes (210 mA), not the 8 mA of the maker's table. Only new time counts so. The data says for each part whether its number is measured, estimated or the maker's.
+
 ## 0.5.4 (unreleased)
 
 - Rows from before 0.4.1 could still show the address of a web app's window in the lists of the Battery and History pages. They count as the browser now, and an old login over SSH shows as "sshd", without addresses. Every number stays.

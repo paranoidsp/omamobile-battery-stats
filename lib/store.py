@@ -68,6 +68,8 @@ NET = ("net.wifi_in", "net.wifi_out", "net.mobile_in", "net.mobile_out", "net.ot
 CPUWAKE = ("cpuwake.times", "cpuwake.screen_off")
 WAKE = ("wake.wakeups", "wake.activations", "wake.active_ms", "wake.prevent_ms")
 SEEN = ("seen.net", "seen.cpuwake")
+POWER = {"power.s": "s", "power.mWh": "mWh", "power.known_s": "s"}      # by state (on, off, sleep), as the gauge measured it
+VOLT = {"power.volt_s": "V s", "power.volt_known_s": "s"}
 MEMORY = ("mem.app", "mem.app_max")                            # lib/modules.py; in a rollup it stands in "more"
 ROWS = {"apps": APP, "net": NET, "cpuwake": CPUWAKE}
 # in hours and days: how many rows stay, which of the numbers say what is large, and whether the rest becomes (other)
@@ -155,7 +157,7 @@ class Store:
             "keep_hour=excluded.keep_hour, keep_day=excluded.keep_day RETURNING id", (module, name, unit, agg, *keep)).fetchone()[0]
 
     def declare_all(self):
-        for prefix, fields in (("battery.", TOP), ("screen.", SCREEN), ("measured.", MEASURED)):
+        for prefix, fields in (("battery.", TOP), ("screen.", SCREEN), ("measured.", MEASURED), ("", POWER), ("", VOLT)):
             for k, unit in fields.items():
                 self.declare("battery", prefix + k, unit)
         self.declare("battery", "battery.level_first", "%", "first")
@@ -199,6 +201,9 @@ class Store:
         v.update({("measured." + k, "", ""): x for k, x in r.get("meas", {}).items() if x is not None})
         v.update({(m, "", ""): r[k] for k, m in (("cap0", "battery.level_first"), ("cap1", "battery.level_last")) if r.get(k) is not None})
         v.update({(m, "", ""): x for m, x in zip(SEEN, r.get("seen", ()), strict=False)})
+        for k, a in r.get("pw", {}).items():
+            state = ("", "") if k == "v" else ("state", k)
+            v.update({(m, *state): x for m, x in zip(VOLT if k == "v" else POWER, a, strict=True)})
         if r.get("profile"):
             v["battery.profile", "profile", r["profile"]] = 1
         v.update({("comp.mAh", "comp", k): x for k, x in r.get("comp", {}).items()})
@@ -426,6 +431,10 @@ def rollups(db, since=0, until=1 << 40, by_day=False, ids=None):
                 r["comp" if b == "mAh" else "comp_s"][name] = v
             elif a in ("screen", "measured", "suspend"):
                 r[{"screen": "scr", "measured": "meas", "suspend": "susp"}[a]][b] = v
+            elif m in POWER:
+                r.setdefault("pw", {}).setdefault(name, [0] * len(POWER))[list(POWER).index(m)] = v
+            elif m in VOLT:
+                r.setdefault("pw", {}).setdefault("v", [0] * len(VOLT))[list(VOLT).index(m)] = v
             elif a == "seen":
                 seen[m] = v
             elif m == "battery.profile":
