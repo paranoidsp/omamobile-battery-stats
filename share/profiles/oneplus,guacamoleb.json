@@ -25,6 +25,9 @@
   "added": "omamobile.* keys are not in the stock file. omamobile.gpu.active is an ESTIMATE (Adreno 640 at its top devfreq step, ~1.7 W at 3.85 V, scaled linearly with frequency), not a measurement: validate with 'omamobile-battery' unaccounted vs fuel gauge under a GPU load (docs in README).",
   "partition": "odm_a /overlay/OdmOverlay-framework-res.apk (static RRO, priority 1004, targets android)"
  },
+ "basis": {
+  "gpu": "estimate"
+ },
  "items": {
   "none": 0,
   "screen.on": 85,

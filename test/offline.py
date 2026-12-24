@@ -213,8 +213,8 @@ loader.exec_module(omb)
 c = omb.conf()
 prof, ppath, how = omb.load_profile(c)
 ok(ppath and ppath.endswith("profiles/oneplus,hotdogb.json"), "profile chosen by DT compatible (%s)" % ppath)
-ok(prof.capacity() == 3800 and len(prof.clusters) == 3 and prof.suspend_ma == 5 and prof.awake_ma == 8,
-   "hotdogb profile: 3800 mAh, 3 clusters, legacy cpu.idle=suspend 5 mA / cpu.awake 8 mA")
+ok(prof.capacity() == 3800 and len(prof.clusters) == 3 and prof.suspend_ma == 5 and prof.awake_ma == 210 and prof.basis == {"cpu_awake": "measured", "gpu": "estimate"},
+   "hotdogb profile: 3800 mAh, 3 clusters, suspended 5 mA, awake 210 mA as measured, and it says so")
 ok(prof.at_freq(prof.clusters[2]["speeds"], prof.clusters[2]["power"], 2956800) == 540.04, "prime core at 2.96 GHz = 540.04 mA")
 
 # ------------------------------------------------------------------ scripted day through the daemon loop
@@ -388,6 +388,23 @@ names_ = ["chrome-192.0.2.7__page-Default", "brave-a.example__-Default", "sshd@3
 ok([omb.as_today(k, n) for k in ("app", "system") for n in names_] == [omb.lib("store").as_today(k, n) for k in ("app", "system") for n in names_]
    and omb.as_today("app", names_[0]) == ("app", omb.BROWSER) and omb.as_today("system-service", names_[2])[1] == "sshd"
    and omb.SITE_WINDOW == omb.lib("store").SITE_WINDOW, "the files and the store have the same rule for old names")
+
+
+# the recorder starts before the radios are there
+late_, root_ = tempfile.mkdtemp(dir=TMP), omb.ROOT
+omb.ROOT = late_
+os.makedirs(late_ + "/proc")
+src_ = omb.Sources(dict(omb.DEFAULTS))
+first_ = omb.snapshot(src_)
+for i_, n_ in (("wlan0", 3000), ("rmnet_ipa0", 900), ("qmapmux0.0", 800)):
+    w_net = late_ + "/sys/class/net/%s/statistics" % i_
+    os.makedirs(w_net)
+    for f_ in ("rx_bytes", "tx_bytes", "rx_packets", "tx_packets"):
+        with open(w_net + "/" + f_, "w") as fh_:
+            fh_.write("%d\n" % (n_ if f_ == "rx_bytes" else 1))
+second_ = omb.snapshot(src_)
+omb.ROOT = root_
+ok((first_["wifi"]["bytes"], second_["wifi"]["bytes"], second_["cell"]["bytes"]) == (0, 3001, 901), "Wi-Fi and mobile data that come after the start are counted, and once")
 
 
 class Labels_:
