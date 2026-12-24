@@ -3,6 +3,10 @@
 What changes for someone using the phone, newest first. A version is what `pacman -Q` shows (without the
 final `-1`). Features raise the middle number, fixes the last.
 
+## 0.6.1 (unreleased)
+
+- Idle is really idle: what the phone takes while in use no longer counts as "screen off" for up to two minutes. The idle number gets lower and steadier; days before this update keep theirs.
+
 ## 0.6.0 (unreleased)
 
 - `omamobile-battery power`: how many watts the phone takes, as the battery's gauge measured it: idle (screen off), on average since the last charge, now, and with the screen on, off or asleep; also by day, and the best and worst idle hour. For the Battery page. Time on the cable doesn't count, and where too little was measured it says so instead of a number.

@@ -525,6 +525,26 @@ r = [json.loads(x) for x in open(os.path.join(c3["STATE_DIR"], "rollups.jsonl"))
 ok(all(abs((x["t1"] - x["t0"]) - x["awake_s"] - x["susp_s"]) < 3 for x in r) and r[0]["t0"] > 1.79e9, "a clock set late moves the window along (%s)" % [
     (x["t0"], x["t1"]) for x in r])
 
+# the screen goes on 10 s after a look, for 20 s, in the middle of two minutes of dark
+c4, t4_ = dict(c, STATE_DIR=os.path.join(TMP, "edges"), RUN_DIR=os.path.join(TMP, "edgesrun")), {"s": 0.0}
+
+
+def edges(secs):
+    ph.run(secs)
+    t4_["s"] += secs
+    ph.plug, ph.status, ph.screen = False, "Discharging", 130 <= t4_["s"] < 150
+    ph.ua = 600000 if ph.screen else 200000
+    ph.flush()
+
+
+edges(0)
+omb.Daemon(c4).run(max_samples=6, sleep=edges)
+pw_ = {}
+for x in open(os.path.join(c4["STATE_DIR"], "rollups.jsonl")):
+    omb.lib("power").merge(pw_, json.loads(x)["pw"])
+ma_ = {k: pw_[k][1] / 3.9 * 3600 / pw_[k][0] for k in ("on", "off")}
+ok(abs(pw_["on"][0] - 20) < 6 and abs(ma_["on"] - 600) < 5 and abs(ma_["off"] - 200) < 5, "a short look at the screen isn't counted as idle (%s, %s)" % (pw_, ma_))
+
 # ------------------------------------------------------------------ the battery page's data
 
 SYN = os.path.join(TMP, "syn")

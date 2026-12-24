@@ -1760,6 +1760,8 @@ class Accountant:
             w["cap1"] = bb["cap"]
             track_add(w, dt, susp, bb["cap"], (T_SCREEN if on_a else 0) | (T_PLUG if b.get("plug") else 0)
                       | (T_CHARGE if charging else 0), ma_b)
+        if bool(a.get("screen")) != bool(b.get("screen")) and ba.get("ua") is not None:
+            bb = dict(bb, ua=ba["ua"])                          # the last reading is of the other state already
         meas_mah = 0.0
         if disch:
             if ba.get("cc") is not None and bb.get("cc") is not None:
@@ -2648,6 +2650,8 @@ class Daemon:
                 sleep(step)
                 slept += step
                 self.reload()
+                if screen_state(self.src)[0] != on:             # or what is used now would count for the state before
+                    break
             cur = snapshot(self.src)
             live = set(cur["procs"])
             self.acc.gpu.discover(live)
