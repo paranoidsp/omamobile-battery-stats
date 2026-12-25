@@ -891,6 +891,14 @@ ok(len(json.dumps(mo, separators=(",", ":"))) < 400000 and mo["buckets"], "timel
 
 omb.clocks = clock0
 
+ok(omb.gnss_receiving() is None, "no omamobile-gnss on this system: location daemons are what there is to go by")
+w("/usr/lib/systemd/system/omamobile-gnss.service", "[Service]\n")
+ok(omb.gnss_receiving() is False, "omamobile-gnss installed and not running: the receiver is off")
+w("/sys/fs/cgroup/system.slice/omamobile-gnss.service/cgroup.procs", "812\n")
+ok(omb.gnss_receiving() is True, "omamobile-gnss running: the receiver is on")
+os.unlink(FAKE + "/sys/fs/cgroup/system.slice/omamobile-gnss.service/cgroup.procs")
+os.unlink(FAKE + "/usr/lib/systemd/system/omamobile-gnss.service")
+
 # ------------------------------------------------------------------ CLI against the fake root
 
 

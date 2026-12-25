@@ -742,6 +742,13 @@ def screen_state(src):
     return on, min(1.0, b / mx)
 
 
+def gnss_receiving():
+    """True or False where omamobile-gnss drives the receiver (its service runs only during a location session), None elsewhere."""
+    if not os.path.exists(ROOT + "/usr/lib/systemd/system/omamobile-gnss.service"):
+        return None
+    return bool(rd(ROOT + "/sys/fs/cgroup/system.slice/omamobile-gnss.service/cgroup.procs"))
+
+
 def snapshot(src):
     src.look()
     wall, mono, boot = clocks()
@@ -770,6 +777,7 @@ def snapshot(src):
         rd(d + "/soft") == "0" and rd(d + "/hard") == "0" for d in src.bt_rfkill)
     s["audio"] = any((rd(p) or "").startswith("state: RUNNING") for p in src.pcm)
     s["flash"] = any((rdi(d + "/brightness") or 0) > 0 for d in src.flash)
+    s["gnss"] = gnss_receiving()
     return s
 
 
@@ -1717,10 +1725,15 @@ class Accountant:
         bt = a.get("bt_on") and b.get("bt_on")
         mas["bt"] = dt * prof.get("bluetooth.on") if bt else 0.0
         act["bt"] = dt if bt else 0.0
-        gps_names = set(c["GPS_PROCS"].split())
-        gps = any(p[0] in gps_names for p in pb.values())
-        mas["gps"] = dt * prof.get("gps.on") if gps else 0.0
-        act["gps"] = dt if gps else 0.0
+        if b.get("gnss") is None:
+            # no receiver service to ask: a location daemon that runs is taken for a receiver that is on
+            gps_names = set(c["GPS_PROCS"].split())
+            gps_s = dt if any(p[0] in gps_names for p in pb.values()) else 0.0
+        else:
+            # GeoClue also runs for cell or Wi-Fi positions, which leave the receiver off
+            gps_s = dt * (bool(a.get("gnss")) + b["gnss"]) / 2
+        mas["gps"] = gps_s * prof.get("gps.on")
+        act["gps"] = gps_s
         aud = awake if a["audio"] and b["audio"] else (awake / 2 if a["audio"] or b["audio"] else 0.0)
         mas["audio"] = aud * (prof.get("dsp.audio") or prof.get("audio"))
         act["audio"] = aud
