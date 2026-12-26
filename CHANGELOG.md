@@ -6,6 +6,7 @@ final `-1`). Features raise the middle number, fixes the last.
 ## 0.6.2 (unreleased)
 
 - The recorder looks as soon as the screen goes on or off, within 5 seconds instead of up to two minutes. So more of the time counts as clearly idle or clearly in use, and what an app takes while in use no longer counts as background.
+- "GPS / location" counts only while the GPS receiver runs. A position from cell towers or Wi-Fi was counted as GPS, for as long as the location service stayed open.
 
 ## 0.6.1 (unreleased)
 
