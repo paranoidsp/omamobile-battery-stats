@@ -3,6 +3,10 @@
 What changes for someone using the phone, newest first. A version is what `pacman -Q` shows (without the
 final `-1`). Features raise the middle number, fixes the last.
 
+## 0.6.6 (unreleased)
+
+- A battery notice that no longer holds also leaves the lock screen: the shell is told to forget it, not only to take it away.
+
 ## 0.6.5 (unreleased)
 
 - Nothing changes on the phone: a tidy-up in the battery notices that the checks asked for.

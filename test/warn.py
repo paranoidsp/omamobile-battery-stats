@@ -256,7 +256,9 @@ class CardTests(unittest.TestCase):
 
     def test_close_dismisses_the_card_by_its_own_title(self):
         calls = []
-        saved = W.subprocess.run, W._session_targets, W._service_key
+        saved = W.subprocess.run, W._session_targets, W._service_key, W.forget_cards
+        forgotten = []
+        W.forget_cards = forgotten.append
         env = os.environ.pop("OMB_WARN_NOTICES", None)
         try:
             W._session_targets = lambda: [(os.geteuid(), "/bus", "unix:path=/bus")]
@@ -271,10 +273,21 @@ class CardTests(unittest.TestCase):
             self.assertFalse(any("CloseNotification" in c for c in calls))
             W.close_notice("limit", {"service": ["now"], "id": "8"})
             self.assertTrue(any("CloseNotification" in c for c in calls))
+            self.assertEqual(forgotten, ["temp", "limit"])
         finally:
-            W.subprocess.run, W._session_targets, W._service_key = saved
+            W.subprocess.run, W._session_targets, W._service_key, W.forget_cards = saved
             if env is not None:
                 os.environ["OMB_WARN_NOTICES"] = env
+
+    def test_the_card_is_forgotten_and_no_other(self):
+        with tempfile.TemporaryDirectory() as d:
+            with open(d + "/history.json", "w") as f:
+                json.dump([{"key": "a1", "summary": W.TITLES["temp"]}, {"key": "b2", "summary": "Wi-Fi has internet"}], f)
+            with open(d + "/live.json", "w") as f:
+                json.dump({"rows": [{"key": "c3", "summary": W.TITLES["temp"]}]}, f)
+            self.assertEqual(W.card_keys(d, W.TITLES["temp"]), ["a1", "c3"])
+            self.assertEqual(W.card_keys(d, W.TITLES["gauge"]), [])
+            self.assertEqual(W.card_keys(d + "/none", W.TITLES["temp"]), [])
 
     def test_titles_do_not_contain_each_other(self):
         for a in W.TITLES.values():

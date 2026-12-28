@@ -314,7 +314,51 @@ def dismiss_card(kind):
     return done
 
 
+def card_keys(store, title):
+    """The keys under which the shell's notice files hold cards of this title."""
+    keys = []
+    for name in ("live.json", "history.json"):
+        try:
+            with open(os.path.join(store, name), encoding="utf-8") as f:
+                todo = [json.load(f)]
+        except (OSError, ValueError):
+            continue
+        while todo:
+            x = todo.pop()
+            if isinstance(x, dict) and x.get("summary") == title and isinstance(x.get("key"), str):
+                keys.append(x["key"])
+            else:
+                todo.extend(x.values() if isinstance(x, dict) else x if isinstance(x, list) else ())
+    return sorted(set(keys))
+
+
+def forget_cards(kind, settle=1.0):
+    """A dismissed card stays in the shell's history, which the lock screen shows: have the shell forget it."""
+    time.sleep(settle)          # the shell writes its files a moment after a change
+    for uid, bus, _addr in _session_targets():
+        try:
+            store = os.path.join(pwd.getpwuid(uid).pw_dir, ".local/state/omarchy/notifications")
+        except KeyError:
+            continue
+        for key in card_keys(store, TITLES[kind]):
+            cmd = ["env", "XDG_RUNTIME_DIR=/run/user/%d" % uid, "OMARCHY_PATH=" + OMARCHY_PATH,
+                   "omarchy-shell", "-q", "notifications", "forget", key]
+            try:
+                _run_as_user(uid, bus, *cmd) if os.geteuid() == 0 else subprocess.run(
+                    cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5)
+            except (OSError, KeyError, subprocess.TimeoutExpired):
+                continue
+
+
 def close_notice(kind, old_record):
+    """Take our card away, from the screen and from what the shell remembers."""
+    done = _close_live(kind, old_record)
+    if "OMB_WARN_NOTICES" not in os.environ and isinstance(old_record, dict):
+        forget_cards(kind)
+    return done
+
+
+def _close_live(kind, old_record):
     """Dismiss our previously shown notification if the same notification service is still running."""
     if "OMB_WARN_NOTICES" in os.environ:
         with open(os.environ["OMB_WARN_NOTICES"], "a", encoding="utf-8") as f:
