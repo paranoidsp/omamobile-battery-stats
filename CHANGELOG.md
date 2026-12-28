@@ -3,6 +3,10 @@
 What changes for someone using the phone, newest first. A version is what `pacman -Q` shows (without the
 final `-1`). Features raise the middle number, fixes the last.
 
+## 0.6.3 (unreleased)
+
+- A desktop notice appears when the battery level or voltage can't be read, when the battery temperature can't be read (or the charger falls back to slow charging without a temperature), or when the phone keeps charging past its charge limit while plugged in. Notices wait through quiet hours (03:30 to 08:00), repeat at most once an hour, and are dismissed when the condition clears.
+
 ## 0.6.2 (unreleased)
 
 - The recorder looks as soon as the screen goes on or off, within 5 seconds instead of up to two minutes. So more of the time counts as clearly idle or clearly in use, and what an app takes while in use no longer counts as background.

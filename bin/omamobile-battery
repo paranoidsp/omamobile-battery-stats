@@ -13,6 +13,8 @@
                                  --use: with the network use and wake-ups per app
   omamobile-battery power                 the watts on the battery page (JSON): idle, on average, by state and
                                  by day, from what the gauge measured
+  omamobile-battery warn [--once] [--count N] [--send | --dry-run | --clear] [--json]
+                                 check battery gauge, temperature and charge limit; notify in the user session
   omamobile-battery charges [-H HOURS] [--json]
                                  every charge: levels, time, charger; --json has the whole curve
   omamobile-battery accuracy [-H HOURS] [--json]
@@ -52,7 +54,7 @@ import time
 import zlib
 from itertools import zip_longest
 
-VERSION = "0.6.2"
+VERSION = "0.6.3"
 SCHEMA = "omamobile-battery-stats/1"
 TIMELINE_SCHEMA = "omamobile-battery-timeline/1"
 ROOT = os.environ.get("OMB_ROOT", "")
@@ -93,6 +95,7 @@ DEFAULTS = {
     "APPS_PER_ROLLUP": "30",
     "PER_APP_NETWORK": "on",
     "PER_APP_WAKEUPS": "on",
+    "BATTERY_WARNINGS": "on",
     "WAKEUPS_PER_ROLLUP": "25",
     "PROFILE": "auto",
     "GPS_PROCS": "geoclue gpsd",
@@ -2543,6 +2546,7 @@ class Daemon:
         self.acc.dir = Direction(os.path.join(c["STATE_DIR"], "current-sign"))
         self.per_app = PerApp(c, self.src)
         self.charge = ChargeLog(c)
+        self.warn = lib("warn").BatteryWarn(c["RUN_DIR"])
         self.history = History(c, self.acc.labeler)
         self.tuned = load_tuning(c, self.src, self.prof.capacity())
         self.pace = []                           # the last hours, for the estimate
@@ -2690,6 +2694,8 @@ class Daemon:
             plug = cur.get("plug")
             bat_ = cur.get("bat") or {}
             self.charge.sample(cur["wall"], bool(plug), bat_, self.acc.dir.charging_ma(bat_, plug), self.src, jump)
+            if turned_on(self.c, "BATTERY_WARNINGS"):
+                self.check_warnings(cur)
             event = None
             if plug != last_plug:
                 bat = cur.get("bat") or {}
@@ -2750,6 +2756,21 @@ class Daemon:
                 return 0
 
     flush_force = False
+
+    def check_warnings(self, cur):
+        try:
+            W = lib("warn")
+            plug = bool(cur.get("plug"))
+            blind = self.warn.kernel_blind_cached(plug)
+            health = W.read_health(ROOT, flow_ma_fn=self.acc.dir.charging_ma,
+                                   temp_stuck_fn=temp_stuck, kernel_blind=blind)
+            for ev, kind, msg in self.warn.step(health, cur["wall"]):
+                if ev == "sent":
+                    print("omamobile-battery: notice (%s): %s" % (kind, msg), file=sys.stderr, flush=True)
+                elif ev == "cleared":
+                    print("omamobile-battery: cleared (%s)" % kind, file=sys.stderr, flush=True)
+        except Exception as e:
+            print("omamobile-battery: battery warning check failed: %r" % e, file=sys.stderr, flush=True)
 
     def labeler_maintenance(self, live):
         self.acc.labeler.prune(live)
@@ -3893,6 +3914,60 @@ def cmd_flush(c):
         return 1
 
 
+def cmd_warn(c, rest):
+    W = lib("warn")
+    js = "--json" in rest
+    clear = "--clear" in rest
+    send = "--send" in rest and "--dry-run" not in rest
+    count = 1
+    i = 0
+    while i < len(rest):
+        a = rest[i]
+        if a == "--count" and i + 1 < len(rest):
+            count = max(1, int(rest[i + 1]))
+            i += 2
+        elif a in ("--once", "--json", "--send", "--dry-run", "--clear"):
+            i += 1
+        else:
+            print(__doc__)
+            return 2
+    warn = W.BatteryWarn(c["RUN_DIR"])
+    if clear:
+        closed = warn.clear_all()
+        if js:
+            print(json.dumps({"schema": W.SCHEMA, "cleared": closed}, separators=(",", ":")))
+        else:
+            print("cleared: " + (", ".join(closed) if closed else "none"))
+        return 0
+    src = Sources(c)
+    plug = any(rd(d + "/online") == "1" for d in src.chargers)
+    way = Direction(os.path.join(c["STATE_DIR"], "current-sign"))
+    blind = warn.kernel_blind_cached(plug)
+    health = W.read_health(ROOT, flow_ma_fn=way.charging_ma, temp_stuck_fn=temp_stuck, kernel_blind=blind)
+    now = clocks()[0]
+    events = []
+    if send:
+        for _ in range(count):
+            events.extend(warn.step(health, now))
+    else:
+        noop_send = lambda k, b, o: (True, o)  # noqa: E731
+        noop_close = lambda k, o: True  # noqa: E731
+        for _ in range(count):
+            events.extend(warn.step(health, now, send_fn=noop_send, close_fn=noop_close, save_state=False))
+    if js:
+        print(json.dumps({"schema": W.SCHEMA, "health": health, "events": events,
+                          "state": warn.status()}, separators=(",", ":")))
+    else:
+        if health["faults"]:
+            for k, msg in health["faults"].items():
+                print("%s: %s" % (k, msg))
+        else:
+            print("ok: battery gauge, temperature and charge limit healthy")
+        for ev, k, _ in events:
+            print("event: %s %s" % (ev, k))
+    return 0
+
+
 def main(argv):
     c = conf()
     cmd = argv[0] if argv and not argv[0].startswith("-") else "summary"
@@ -3903,6 +3978,8 @@ def main(argv):
         return cmd_tune(c, rest)
     if cmd == "config":
         return cmd_config(c, rest)
+    if cmd == "warn":
+        return cmd_warn(c, rest)
     if cmd == "history" and rest[:1] == ["delete"]:
         return cmd_delete(c, rest[1:])
     if cmd == "history":                         # what the History page shows
