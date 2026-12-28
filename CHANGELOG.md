@@ -3,6 +3,10 @@
 What changes for someone using the phone, newest first. A version is what `pacman -Q` shows (without the
 final `-1`). Features raise the middle number, fixes the last.
 
+## 0.6.4 (unreleased)
+
+- The battery notices are taken off the screen and the lock screen once the fault is gone (they stayed there before). Each fault has its own title.
+
 ## 0.6.3 (unreleased)
 
 - A desktop notice appears when the battery level or voltage can't be read, when the battery temperature can't be read (or the charger falls back to slow charging without a temperature), or when the phone keeps charging past its charge limit while plugged in. Notices wait through quiet hours (03:30 to 08:00), repeat at most once an hour, and are dismissed when the condition clears.

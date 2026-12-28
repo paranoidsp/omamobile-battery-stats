@@ -39,7 +39,9 @@ VOLT_MIN, VOLT_MAX = 2_000_000, 5_000_000
 KERNEL_LOG_CHECK_S = 300
 KINDS = ("gauge", "temp", "limit")
 BUSES = "/run/user/*/bus"
-TITLE = "Battery"
+# One title per fault: the shell takes a card away by its title (dismiss_card).
+TITLES = {"gauge": "Battery can't be read", "temp": "Battery temperature unknown", "limit": "Charge limit not holding"}
+OMARCHY_PATH = "/usr/share/omarchy"
 
 BLIND_MARK = "no battery temperature: charging with at most"
 RECOVER_MARK = "battery at "
@@ -263,8 +265,9 @@ def _session_targets():
     return [(uid, bus, "unix:path=" + bus) for uid, bus in _find_user_buses()]
 
 
-def send_notice(kind, body, old_record=None, title=TITLE):
+def send_notice(kind, body, old_record=None, title=None):
     """Send a critical desktop notice to the active user session. Returns (ok, new_record)."""
+    title = title or TITLES[kind]
     if "OMB_WARN_NOTICES" in os.environ:
         with open(os.environ["OMB_WARN_NOTICES"], "a", encoding="utf-8") as f:
             f.write(json.dumps({"kind": kind, "title": title, "body": body}) + "\n")
@@ -296,6 +299,21 @@ def send_notice(kind, body, old_record=None, title=TITLE):
     return False, old_record
 
 
+def dismiss_card(kind):
+    """The shell keeps a card on screen after its sender has closed it (CloseNotification), so ask the shell to take it away."""
+    done = False
+    for uid, bus, addr in _session_targets():
+        cmd = ["env", "XDG_RUNTIME_DIR=/run/user/%d" % uid, "OMARCHY_PATH=" + OMARCHY_PATH,
+               "omarchy-shell", "-q", "notifications", "dismiss", TITLES[kind]]
+        try:
+            r = _run_as_user(uid, bus, *cmd) if os.geteuid() == 0 else subprocess.run(
+                cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5)
+            done = r.returncode == 0 or done
+        except (OSError, KeyError, subprocess.TimeoutExpired):
+            continue
+    return done
+
+
 def close_notice(kind, old_record):
     """Dismiss our previously shown notification if the same notification service is still running."""
     if "OMB_WARN_NOTICES" in os.environ:
@@ -304,10 +322,12 @@ def close_notice(kind, old_record):
         return True
     if not isinstance(old_record, dict):
         return False
+    # first: this also works after a restart of the shell, which brings the card back under another id
+    dismissed = dismiss_card(kind)
     service = old_record.get("service")
     nid = str(old_record.get("id", ""))
     if not service or not nid.isdigit():
-        return False
+        return dismissed
     for uid, bus, addr in _session_targets():
         try:
             if bus:
@@ -325,7 +345,7 @@ def close_notice(kind, old_record):
                     return True
         except (OSError, KeyError, subprocess.TimeoutExpired):
             continue
-    return False
+    return dismissed
 
 
 class BatteryWarn:

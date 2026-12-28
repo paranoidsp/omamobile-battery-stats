@@ -251,5 +251,34 @@ class BatteryWarnTests(unittest.TestCase):
             self.assertFalse(os.path.exists(d + "/run/warn.json"))
 
 
+class CardTests(unittest.TestCase):
+    """A recovery or 'warn --clear' takes the card off the screen (#87: the three cards stayed on the lock screen)."""
+
+    def test_close_dismisses_the_card_by_its_own_title(self):
+        calls = []
+        saved = W.subprocess.run, W._session_targets, W._service_key
+        env = os.environ.pop("OMB_WARN_NOTICES", None)
+        try:
+            W._session_targets = lambda: [(os.geteuid(), "/bus", "unix:path=/bus")]
+            W._service_key = lambda uid, bus: ["now"]
+            W.subprocess.run = lambda argv, **kw: calls.append(argv) or subprocess.CompletedProcess(argv, 0, "", "")
+            if os.geteuid() == 0:
+                self.skipTest("root")
+            # another shell than the one that showed it: no CloseNotification, the card still goes
+            self.assertTrue(W.close_notice("temp", {"service": ["before"], "id": "7"}))
+            self.assertEqual(calls[-1][-4:], ["-q", "notifications", "dismiss", W.TITLES["temp"]])
+            self.assertIn("OMARCHY_PATH=/usr/share/omarchy", calls[-1])
+            self.assertFalse(any("CloseNotification" in c for c in calls))
+            W.close_notice("limit", {"service": ["now"], "id": "8"})
+            self.assertTrue(any("CloseNotification" in c for c in calls))
+        finally:
+            W.subprocess.run, W._session_targets, W._service_key = saved
+            if env is not None:
+                os.environ["OMB_WARN_NOTICES"] = env
+
+    def test_titles_do_not_contain_each_other(self):
+        for a in W.TITLES.values():
+            self.assertEqual([b for b in W.TITLES.values() if a in b], [a])
+
 if __name__ == "__main__":
     unittest.main()
