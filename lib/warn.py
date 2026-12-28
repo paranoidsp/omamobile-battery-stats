@@ -302,7 +302,7 @@ def send_notice(kind, body, old_record=None, title=None):
 def dismiss_card(kind):
     """The shell keeps a card on screen after its sender has closed it (CloseNotification), so ask the shell to take it away."""
     done = False
-    for uid, bus, addr in _session_targets():
+    for uid, bus, _addr in _session_targets():
         cmd = ["env", "XDG_RUNTIME_DIR=/run/user/%d" % uid, "OMARCHY_PATH=" + OMARCHY_PATH,
                "omarchy-shell", "-q", "notifications", "dismiss", TITLES[kind]]
         try:
