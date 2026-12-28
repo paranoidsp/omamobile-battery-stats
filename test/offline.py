@@ -787,6 +787,8 @@ ok(sum(x[1] + x[2] for b in us_["buckets"] for x in b.get("n", [])) > 1000 and a
    and all(0 < b["seen"][0] <= b["t1"] - b["t0"] for b in us_["buckets"] if "n" in b) and us_["per_app"] == ["", ""]
    and not any("n" in b or "c" in b or "seen" in b for b in mo["buckets"]), "timeline --use has network use and wake-ups per app; without it nothing is added")
 cli_ = subprocess.run([sys.executable, "-I", BIN, "timeline", "-H", "24", "--use"], capture_output=True, text=True, env=dict(os.environ, OMB_STATE_DIR=YEAR))
+if cli_.returncode:                      # say why, not only "not ok"
+    print("# timeline --use said", cli_.returncode, cli_.stderr[-600:])
 ok(cli_.returncode == 0 and "users" in json.loads(cli_.stdout), "timeline --use on the command line")
 print("# timeline: a year %.2f s, %d kB; 30 days %.2f s, %d kB" % (t1_ - t0_, len(omb.dump(yr)) / 1000, t2_ - t1_, len(omb.dump(mo)) / 1000))
 late = END - 20 * 86400
