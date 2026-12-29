@@ -49,7 +49,11 @@ done
   || fail "wants link resolves"
 grep -c '^ExecStart=/usr/bin/omamobile-battery daemon$' "$r/usr/lib/systemd/system/omamobile-battery-stats.service" >/dev/null || fail "unit runs the daemon"
 grep -c '^StateDirectory=mobile-os/battery-stats$' "$r/usr/lib/systemd/system/omamobile-battery-stats.service" >/dev/null || fail "unit owns its state dir"
-pass "install stages the layout"
+u=$r/usr/lib/systemd/system/omamobile-battery-stats.service
+for line in Group=wheel StateDirectoryMode=0750 RuntimeDirectoryMode=0750 UMask=0027; do
+  grep -qx "$line" "$u" || fail "the history is for its owner only: unit has $line"
+done
+pass "install stages the layout; the history folders are closed to other users"
 if command -v systemd-analyze >/dev/null; then
   out=$(SYSTEMD_LOG_LEVEL=err systemd-analyze verify --root="$r" --man=no "$r"/usr/lib/systemd/system/omamobile-battery-*.{service,timer} 2>&1 \
     | grep -v -E 'is not executable|not found|Unit .* not found' || true)

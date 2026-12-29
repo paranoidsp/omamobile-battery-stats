@@ -3,6 +3,11 @@
 What changes for someone using the phone, newest first. A version is what `pacman -Q` shows (without the
 final `-1`). Features raise the middle number, fixes the last.
 
+## 0.6.8 (unreleased)
+
+- The history, which says which apps were used when, is no longer readable by every program account on the phone: its folders
+  are open to the system and to the owner only. Settings and the battery pages show it as before.
+
 ## 0.6.7 (unreleased)
 
 - The recorder takes less processor time: at each write it read its whole old text history again once that was eight days old.

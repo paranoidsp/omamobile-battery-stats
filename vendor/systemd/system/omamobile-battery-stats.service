@@ -8,10 +8,14 @@ ExecStart=/usr/bin/omamobile-battery daemon
 # SIGTERM makes the daemon write its RAM window before it exits.
 KillSignal=SIGTERM
 TimeoutStopSec=10
+# The history says which apps were used when: only root and the administrators' group (the owner's pages run as the owner)
+# may open the two folders.
+Group=wheel
+UMask=0027
 StateDirectory=mobile-os/battery-stats
-StateDirectoryMode=0755
+StateDirectoryMode=0750
 RuntimeDirectory=omamobile-battery-stats
-RuntimeDirectoryMode=0755
+RuntimeDirectoryMode=0750
 Restart=on-failure
 RestartSec=30
 Nice=10
