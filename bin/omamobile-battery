@@ -54,7 +54,7 @@ import time
 import zlib
 from itertools import zip_longest
 
-VERSION = "0.6.6"
+VERSION = "0.6.7"
 SCHEMA = "omamobile-battery-stats/1"
 TIMELINE_SCHEMA = "omamobile-battery-timeline/1"
 ROOT = os.environ.get("OMB_ROOT", "")
@@ -3030,6 +3030,33 @@ def finish_move(c):
     os.unlink(os.path.join(c["STATE_DIR"], "moving.json"))
 
 
+_recorded = {}                                   # path: (which file, bytes counted, seconds recorded in them)
+
+
+def recorded(path):
+    """The seconds of recorded time in the detail. The daemon asks at every write, so what was counted before is kept and
+    only what was appended since is read; a file that was replaced or got shorter is counted again from the start."""
+    with open(path, "rb") as f:
+        st = os.fstat(f.fileno())
+        which = (st.st_dev, st.st_ino)
+        old, pos, secs = _recorded.get(path, (None, 0, 0))
+        if old != which or st.st_size < pos:
+            pos = secs = 0
+        f.seek(pos)
+        for line in f:
+            if not line.endswith(b"\n"):            # still being written, or torn by a cut: next time
+                break
+            pos += len(line)
+            try:
+                r = json.loads(line.decode("utf-8", "replace"))
+                if r["t1"] >= 0 and r["t0"] <= r["t1"]:
+                    secs += min(r["t1"] - r["t0"], 86400)
+            except (ValueError, KeyError, TypeError):
+                continue
+    _recorded[path] = (which, pos, secs)
+    return secs
+
+
 def thin(c, force=False):
     """All but the last DETAIL_DAYS of recorded time goes into history.jsonl in steps of an hour, and from there, as
     well, into days.jsonl in steps of a day (UTC), which makes a year quick to read. Runs when a day's worth is due.
@@ -3050,10 +3077,10 @@ def thin(c, force=False):
         return False
     if not force and first is not None and 0 <= last_t1(main) - first < (DETAIL_DAYS + 1) * 86400:
         return False                             # a quick look only; what counts is the time recorded
+    if not force and recorded(main) < (DETAIL_DAYS + 1) * 86400:
+        return False
     rows = read_rows(main, strict=True)
     secs = [min(r["t1"] - r["t0"], 86400) for r in rows]
-    if not force and sum(secs) < (DETAIL_DAYS + 1) * 86400:
-        return False
     i, left = len(rows), DETAIL_DAYS * 86400
     while i and left >= secs[i - 1]:
         i -= 1
@@ -3063,6 +3090,7 @@ def thin(c, force=False):
     if i:
         replace_file(os.path.join(c["STATE_DIR"], "moving.json"), [dump({"last": rows[i - 1], "rows": coarse(rows[:i])})])
         replace_file(main, [dump(r) for r in rows[i:]])
+        _recorded.pop(main, None)
         finish_move(c)
     prune(c)
     return True

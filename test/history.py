@@ -133,3 +133,21 @@ ok(ask("day", tempfile.mkdtemp())["apps"] == [], "nothing recorded yet")
 os.environ["TZ"] = "Europe/Berlin"
 time.tzset()
 ok([b - a for a, b in H.slots("week", 1_792_900_000)].count(90000) == 1, "a day of 25 hours is one day")
+
+# The recorder asks at every write how much time the detail holds (#157): only what was appended is read again.
+loader = importlib.machinery.SourceFileLoader("omb", str(HERE.parent / "bin/omamobile-battery"))
+B = importlib.util.module_from_spec(importlib.util.spec_from_loader("omb", loader))
+loader.exec_module(B)
+detail = pathlib.Path(tempfile.mkdtemp(), "rollups.jsonl")
+line = [json.dumps({"t0": n * 600, "t1": n * 600 + 300}) + "\n" for n in range(40)]
+detail.write_text("".join(line[:30]))
+parsed, loads = [], B.json.loads
+B.json.loads = lambda x: parsed.append(1) or loads(x)
+ok(B.recorded(str(detail)) == 9000 and len(parsed) == 30, "the first time the whole detail is read")
+with detail.open("a") as f:
+    f.write("".join(line[30:]) + '{"t0": 99999, "t1"')
+parsed.clear()
+ok(B.recorded(str(detail)) == 12000 and len(parsed) == 10, "then only what was appended, without a line still being written")
+B.replace_file(str(detail), line[:5])
+ok(B.recorded(str(detail)) == 1500, "a file that was replaced is counted again")
+B.json.loads = loads

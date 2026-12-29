@@ -3,6 +3,11 @@
 What changes for someone using the phone, newest first. A version is what `pacman -Q` shows (without the
 final `-1`). Features raise the middle number, fixes the last.
 
+## 0.6.7 (unreleased)
+
+- The recorder takes less processor time: at each write it read its whole old text history again once that was eight days old.
+  It now reads it once and then only what is new.
+
 ## 0.6.6 (unreleased)
 
 - A battery notice that no longer holds also leaves the lock screen: the shell is told to forget it, not only to take it away.
