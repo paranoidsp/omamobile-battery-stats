@@ -12,9 +12,9 @@ tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 bash -n install || fail "install parses"
 bash -n test/all || fail "test/all parses"
 sh -n vendor/systemd/system-sleep/omamobile-battery-stats || fail "sleep hook parses"
-python3 -c 'import ast,sys; [ast.parse(open(f).read(), f) for f in sys.argv[1:]]' bin/omamobile-battery lib/store.py lib/modules.py lib/history.py lib/power.py lib/warn.py test/power.py test/warn.py test/history.py test/history-review.py test/fault-review.py test/store.py test/modules.py test/offline.py test/data-loss.py test/synth.py test/settings.py test/tuning.py test/heavy-load.py test/measure \
+python3 -c 'import ast,sys; [ast.parse(open(f).read(), f) for f in sys.argv[1:]]' bin/omamobile-battery lib/store.py lib/modules.py lib/history.py lib/power.py lib/warn.py test/power.py test/cost.py test/warn.py test/history.py test/history-review.py test/fault-review.py test/store.py test/modules.py test/offline.py test/data-loss.py test/synth.py test/settings.py test/tuning.py test/heavy-load.py test/measure \
   || fail "python parses"
-for f in bin/omamobile-battery lib/store.py lib/modules.py lib/history.py lib/power.py lib/warn.py test/power.py test/warn.py test/history.py test/history-review.py test/fault-review.py test/store.py test/modules.py install test/all test/offline.py test/data-loss.py test/synth.py test/settings.py test/tuning.py test/heavy-load.py test/measure etc/battery-stats.conf PKGBUILD \
+for f in bin/omamobile-battery lib/store.py lib/modules.py lib/history.py lib/power.py lib/warn.py test/power.py test/cost.py test/warn.py test/history.py test/history-review.py test/fault-review.py test/store.py test/modules.py install test/all test/offline.py test/data-loss.py test/synth.py test/settings.py test/tuning.py test/heavy-load.py test/measure etc/battery-stats.conf PKGBUILD \
          vendor/systemd/system/*.service vendor/systemd/system-sleep/omamobile-battery-stats omamobile-battery-stats.install; do
   grep -c 'SPDX-License-Identifier: MIT' "$f" >/dev/null || fail "$f has no SPDX header"
 done
@@ -28,7 +28,7 @@ if command -v shellcheck >/dev/null; then
   pass "shellcheck"
 fi
 if command -v ruff >/dev/null; then
-  ruff check --quiet --isolated --line-length 140 --select E,F,W,B --per-file-ignores 'test/*:E501' bin/omamobile-battery lib/store.py lib/modules.py lib/history.py lib/power.py lib/warn.py test/power.py test/warn.py test/history.py test/history-review.py test/fault-review.py test/store.py test/modules.py test/offline.py test/data-loss.py test/synth.py test/settings.py test/tuning.py test/heavy-load.py test/measure || fail "ruff"
+  ruff check --quiet --isolated --line-length 140 --select E,F,W,B --per-file-ignores 'test/*:E501' bin/omamobile-battery lib/store.py lib/modules.py lib/history.py lib/power.py lib/warn.py test/power.py test/cost.py test/warn.py test/history.py test/history-review.py test/fault-review.py test/store.py test/modules.py test/offline.py test/data-loss.py test/synth.py test/settings.py test/tuning.py test/heavy-load.py test/measure || fail "ruff"
   pass "ruff"
 fi
 
@@ -76,6 +76,8 @@ out=$(python3 test/fault-review.py 2>&1) || fail "a fault of the store, and dele
 pass "a fault of the store: no row blocks others, none is missing after a restart; deleting stops the recorder"
 out=$(python3 test/power.py 2>&1) || fail "the watts: $(tail -20 <<<"$out")"
 pass "watts: idle, average and by state from what the gauge measured; the cable and guesses are left out"
+out=$(python3 -I test/cost.py "$r/usr/bin/omamobile-battery" 2>&1) || fail "the recorder's own cost: $(tail -20 <<<"$out")"
+pass "the recorder's own cost: judged above 0.4 % of a core, named by release"
 out=$(python3 test/warn.py 2>&1) || fail "battery warnings: $(tail -20 <<<"$out")"
 pass "battery warnings: unreadable gauge, unreadable temp, charge limit not holding, quiet hours, rate limit, recovery"
 out=$(python3 test/history-review.py 2>&1) || fail "the recorder's writer: $(tail -20 <<<"$out")"

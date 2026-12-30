@@ -146,6 +146,20 @@ def releases(path):
     return out
 
 
+def cost(rows):
+    """The recorder's own processor time in rollups: [(state, release, self_cpu_s, awake seconds)].
+    A row counts as "on" or "off" if the screen was that for nine tenths of its time awake, else as "mixed": its CPU time
+    isn't split by the screen. release: None for a row that has none."""
+    out = []
+    for r in rows:
+        awake, cpu = r.get("awake_s", 0), r.get("self_cpu_s")
+        if awake <= 0 or cpu is None:
+            continue
+        on = r.get("scr", {}).get("on_s", 0) / awake
+        out.append(("on" if on >= 0.9 else "off" if on <= 0.1 else "mixed", r.get("release"), cpu, awake))
+    return out
+
+
 def day_of(t):
     return int(datetime.datetime.combine(datetime.date.fromtimestamp(t), datetime.time()).timestamp())
 
