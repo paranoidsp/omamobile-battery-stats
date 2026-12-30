@@ -58,6 +58,7 @@ omamobile-battery now                   reading right now
 omamobile-battery <any of the above> --json
 omamobile-battery timeline [-H 24] [--bucket 3600] [--before 24] [--use]   JSON for the battery page
 omamobile-battery status                daemon, profile, measured overhead
+omamobile-battery cost                  the recorder's own CPU, 24 h; exit 1 above 0.4 % of a core, screen on
 omamobile-battery accuracy              what it said about time left and time to full, and what happened
 omamobile-battery history day           screen time, battery and data by hour and app, as JSON (or week, month: by day)
 sudo omamobile-battery history delete --yes   delete everything recorded on this phone, for good
