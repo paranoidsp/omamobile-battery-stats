@@ -3,6 +3,11 @@
 What changes for someone using the phone, newest first. A version is what `pacman -Q` shows (without the
 final `-1`). Features raise the middle number, fixes the last.
 
+## 0.6.9 (unreleased)
+
+- `omamobile-battery cost` says how much processor time the recorder itself took in the last 24 hours, with the screen on
+  and off and by release, and fails above 0.4 % of one core with the screen on. Each recorded row names the release.
+
 ## 0.6.8 (unreleased)
 
 - The history, which says which apps were used when, is no longer readable by every program account on the phone: its folders
