@@ -56,7 +56,7 @@ import time
 import zlib
 from itertools import zip_longest
 
-VERSION = "0.7.1"
+VERSION = "0.7.2"
 SCHEMA = "omamobile-battery-stats/1"
 TIMELINE_SCHEMA = "omamobile-battery-timeline/1"
 ROOT = os.environ.get("OMB_ROOT", "")
@@ -3455,7 +3455,8 @@ def timeline(c, hours=24.0, bucket=0, before=0.0, top=40, use=False):
     groups = []
     for r in rows:
         # never merge charging with discharging: their numbers mean different things
-        key = (int(r["t0"] // bucket) if bucket else r["t0"], on_battery(r) >= 0.5)
+        # by the clock here: India is half an hour off the world's, and an hour across midnight would belong to the wrong day
+        key = (int((r["t0"] + time.localtime(r["t0"]).tm_gmtoff) // bucket) if bucket else r["t0"], on_battery(r) >= 0.5)
         if groups and groups[-1][0] == key:
             groups[-1][1].append(r)
         else:

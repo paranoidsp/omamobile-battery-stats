@@ -13,6 +13,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import zipfile
 
 STAGED = sys.argv[1]
@@ -577,6 +578,12 @@ ok(six["to"] - six["from"] == 21600 and 4 <= len(six["buckets"]) < len(t["bucket
 wk = omb.timeline(ct, 168.0, 3600)
 ok(len(wk["buckets"]) < 220 and len(json.dumps(wk)) < 300000, "timeline: a week in hours (%d steps, %d kB)" % (
     len(wk["buckets"]), len(json.dumps(wk, separators=(",", ":"))) // 1000))
+os.environ["TZ"] = "Asia/Kolkata"
+time.tzset()
+ist = omb.timeline(ct, 168.0, 3600)["buckets"]
+ok(all((b["t0"] + 19800) // 86400 == (max(b["t0"], b["t1"] - 901) + 19800) // 86400 for b in ist), "timeline: no hour lies across midnight (but for a row of 15 min) where the clock is half an hour off")
+os.environ["TZ"] = "UTC"
+time.tzset()
 # rollups from before 0.2.0 have no levels, and their status could be wrong
 legacy = os.path.join(TMP, "legacy")
 os.makedirs(legacy)

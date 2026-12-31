@@ -3,10 +3,11 @@
 What changes for someone using the phone, newest first. A version is what `pacman -Q` shows (without the
 final `-1`). Features raise the middle number, fixes the last.
 
-## 0.7.1 (unreleased)
+## 0.7.2 (unreleased)
 
 - `omamobile-battery timeline` has the measured watts in every step, with the screen on, off and asleep, so that the Battery
   page can show them for any stretch you choose, not only since the last charge.
+- Steps of an hour follow the clock of the time zone, also where it is half an hour off: no hour belongs to two days.
 
 ## 0.6.9 (unreleased)
 
