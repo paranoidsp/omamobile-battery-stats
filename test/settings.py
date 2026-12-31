@@ -54,7 +54,7 @@ with tempfile.TemporaryDirectory() as t:
     profile("")
     ok(sending() == (False, False), "sending: a profile without a computer ends it")
     ok(sending("off") == 0, "sending: off can always be chosen")
-ok(len(rows) == len(actions) == 6, "six rows, six root actions")
+ok(len(rows) == len(actions) == 7, "seven rows, seven root actions")
 for sid, s in rows.items():
     name, regex, *command = actions[s["set"][1]]
     if s["type"] == "bool":

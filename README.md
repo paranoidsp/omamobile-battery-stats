@@ -46,6 +46,21 @@ It is device-agnostic. Per-device power profiles live in `share/profiles/<dt-com
 
 **What it costs.** The network programs run once per packet, the other one at every task switch. Neither ever wakes the phone. To measure it: `sudo sysctl kernel.bpf_stats_enabled=1`, use the phone, `omamobile-battery status` (runs and ns each), then set it back to 0. `sudo python3 -I /path/to/test/kernel.py` tests the counters on a real kernel. Needs `CONFIG_CGROUP_BPF` and `CONFIG_BPF_EVENTS`; without them the recorder runs on and `status` says so. A fault in one of the counters switches that one off, is written to the journal once, and touches nothing else; off and on in Settings starts it again.
 
+## Why it drains (two weeks)
+
+`lib/detail.py` records what the rest of the history doesn't say, from the first start for two weeks; then it ends by itself. Switch: Settings > Power & Battery > "Find what drains the battery", `DRAIN_DETAIL=` in the config, or `sudo omamobile-battery config set detail off`; switching it on again after the end gives two more weeks. `omamobile-battery status` says until when. It reads only while the recorder samples, so only while the phone is awake, and never wakes it. The rows go to `history.db` only:
+
+| metric | what |
+|---|---|
+| `why.awake_s` | screen off and awake, by the reason `omamobile-sleepd` logged |
+| `why.woke` | what ended a sleep (interrupt name) |
+| `why.failed` | failed sleeps: driver, step, error (the kernel keeps only the last one's name) |
+| `chip.count`, `chip.s` | `aosd`, `cxsd`, `ddr` and the subprocessors from `qcom_stats`, and the processor clusters powered down; left out where the kernel doesn't have them |
+| `dev.on_s`, `dev.seen_s` | devices powered while dark and awake (runtime PM), and the seconds looked at |
+| `lit.level_s`, `route.s`, `wifi.ps_s`, `mobile.tech_s`, `clock.MHz` | brightness in quarters, the default route, Wi-Fi power saving, mobile network kind, mean clock |
+
+Not recorded because the kernel offers no number: which rail or clock is on over time (debugfs lists them, but not for how long).
+
 ## Commands
 
 ```

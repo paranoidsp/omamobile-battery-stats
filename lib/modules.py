@@ -42,6 +42,7 @@ class Modules:
         self.root = root
         self.agg = {m[1]: m[3] for m in self.metrics}
         self.n, self.wait, self.disk, self.zones = 0, {}, None, None
+        self.mobile = {}                # what ModemManager last said, also for lib/detail.py
         self.since = dict.fromkeys(self.every, 0.0)
         self.clear()
 
@@ -156,7 +157,9 @@ class Modules:
         p = self.modem_manager()
         for objects in json.loads(p)["data"] if p else ():
             for interfaces in objects.values():
-                q = interfaces.get("org.freedesktop.ModemManager1.Modem", {}).get("SignalQuality", {}).get("data")
+                modem = interfaces.get("org.freedesktop.ModemManager1.Modem", {})
+                self.mobile = {"tech": modem.get("AccessTechnologies", {}).get("data", 0)}
+                q = modem.get("SignalQuality", {}).get("data")
                 if q and q[0]:
                     yield "signal.mobile", "", "", q[0]
                     return

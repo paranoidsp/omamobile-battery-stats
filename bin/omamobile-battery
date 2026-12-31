@@ -56,7 +56,7 @@ import time
 import zlib
 from itertools import zip_longest
 
-VERSION = "0.7.3"
+VERSION = "0.8.3"
 SCHEMA = "omamobile-battery-stats/1"
 TIMELINE_SCHEMA = "omamobile-battery-timeline/1"
 ROOT = os.environ.get("OMB_ROOT", "")
@@ -99,6 +99,7 @@ DEFAULTS = {
     "APPS_PER_ROLLUP": "30",
     "PER_APP_NETWORK": "on",
     "PER_APP_WAKEUPS": "on",
+    "DRAIN_DETAIL": "on",
     "BATTERY_WARNINGS": "on",
     "WAKEUPS_PER_ROLLUP": "25",
     "PROFILE": "auto",
@@ -134,6 +135,7 @@ RANGES = {
 SWITCHES = {
     "PER_APP_NETWORK": "network_per_app",
     "PER_APP_WAKEUPS": "wakeups_per_app",
+    "DRAIN_DETAIL": "detail",                # lib/detail.py: two weeks, then it ends by itself
 }
 
 
@@ -2415,6 +2417,29 @@ class History:
                 self.mods.modem_manager = lambda: ""         # a test's phone has no modem of its own to ask
         except Exception as e:
             print("omamobile-battery: no memory, temperatures, storage, signal: %r" % e, file=sys.stderr)
+        self.detail, self.detail_cpu = None, 0.0
+        try:
+            self.detail = lib("detail").Detail(c, ROOT)
+            if ROOT:
+                self.detail.journal = lambda _since: []      # nor its journal and its Wi-Fi
+                self.detail.powersave = lambda: None
+        except Exception as e:
+            print("omamobile-battery: no detail on what drains: %r" % e, file=sys.stderr)
+
+    def detail_call(self, f, *args):
+        """One step of lib/detail.py, with what it took; after a fault it is left out until the next start."""
+        cpu = sum(os.times()[:4])
+        try:
+            return f(*args)
+        except Exception as e:
+            print("omamobile-battery: detail stopped after a fault: %r" % e, file=sys.stderr)
+            self.detail = None
+        finally:
+            self.detail_cpu += sum(os.times()[:4]) - cpu
+
+    def between(self, prev, cur):
+        if self.detail:
+            self.detail_call(self.detail.sample, prev, cur, self.mods.mobile if self.mods else None)
 
     def guarded(self, f, *args):
         if self.fault and time.monotonic() < self.wait:
@@ -2435,7 +2460,7 @@ class History:
         store = lib("store").Store(os.path.join(self.c["STATE_DIR"], "history.db"))
         try:
             store.take_over(self.c["STATE_DIR"])
-            store.add_metrics([*(self.mods.metrics if self.mods else ()), FRONT])
+            store.add_metrics([*(self.mods.metrics if self.mods else ()), *(self.detail.metrics if self.detail else ()), FRONT])
         except BaseException:
             store.close()
             raise
@@ -2512,6 +2537,12 @@ class History:
         except Exception as e:
             print("omamobile-battery: modules stopped after a fault: %r" % e, file=sys.stderr)
             self.mods = None
+        if self.detail:
+            rows = self.detail_call(self.detail.values) or []
+            if self.detail_cpu and rows:
+                rows.append(["module.cpu_s", "module", "detail", round(self.detail_cpu, 3)])
+                self.detail_cpu = 0.0
+            more += rows
         self.hold("rollup", dict(rec, more=more))
         self.guarded(self.care)
 
@@ -2692,6 +2723,7 @@ class Daemon:
                 add(w["front"], front, on_s)
             front = in_front(self.acc.labeler, cur["procs"]) if cur.get("screen") else None
             self.history.sample(max(0.0, cur["mono"] - prev["mono"]), list(cur["cg_ids"].values()))
+            self.history.between(prev, cur)
             self.per_app.interval(w, cur["cg_ids"], self.acc.labeler, prev.get("screen"), self.acc.radio,
                                   max(0.0, cur["boot"] - prev["boot"]))
             # The clock was set (it is wrong after a flat battery until the network corrects it): move the window along.
@@ -3541,7 +3573,7 @@ def timeline(c, hours=24.0, bucket=0, before=0.0, top=40, use=False):
             "running": bool(live and os.path.exists(P("/proc/%s" % live.get("pid")))),
             "level": [x for x in lv if x[0] >= start - 3600], "bands": bands(rows), "events": evs,
             "parts": parts, "apps": apps, "wakes": wakes, "users": users, "buckets": out, "before": prev,
-            "per_app": [((live or {}).get("per_app") or {}).get(key, {}).get("state", "") for key in SWITCHES]}
+            "per_app": [((live or {}).get("per_app") or {}).get(key, {}).get("state", "") for key in ("PER_APP_NETWORK", "PER_APP_WAKEUPS")]}
 
 
 def power_page(c, days=30):
@@ -3784,6 +3816,10 @@ def cmd_status(c):
         pct = 100.0 * live["self_cpu_total_s"] / up if up > 0 else 0
         print("daemon pid %s %s; its CPU: %.2f s over %s awake = %.3f%% of one core" % (
             live["pid"], "running" if running else "NOT running", live["self_cpu_total_s"], fmt_d(up), pct))
+        if not turned_on(c, "DRAIN_DETAIL"):
+            print("detail on what drains: off")
+        elif detail_until(c):
+            print("detail on what drains: %s %s" % ("ended" if detail_over(c) else "on until", time.strftime("%F", time.localtime(detail_until(c)))))
         for key, x in (live.get("per_app") or {}).items():
             line = "%s: %s" % ({"PER_APP_NETWORK": "network per app", "PER_APP_WAKEUPS": "wake-ups per app"}.get(key, key), x["state"])
             if x.get("ns"):                          # only with kernel.bpf_stats_enabled=1
@@ -3887,6 +3923,18 @@ def cmd_send(args):
     return 0
 
 
+def detail_until(c):
+    try:
+        with open(os.path.join(c["STATE_DIR"], lib("detail").UNTIL)) as f:
+            return int(f.read().strip())
+    except (OSError, ValueError):
+        return 0                                  # not begun
+
+
+def detail_over(c):
+    return 0 < detail_until(c) <= time.time()
+
+
 def cmd_config(c, args):
     """config get | config set NAME VALUE | config reset NAME: the settings with a range, for the Settings app."""
     if args[:1] == ["send"]:
@@ -3896,7 +3944,7 @@ def cmd_config(c, args):
     user = {k: v for k, v in read_conf(USER_CONF_PATH).items() if k in RANGES or k in SWITCHES}
     if args == ["get"] or not args:
         print(json.dumps(dict({"available": True}, **{n: setting(c, k) for n, k in names.items()},
-                              **{n: turned_on(c, k) for n, k in switches.items()},
+                              **{n: turned_on(c, k) and not (n == "detail" and detail_over(c)) for n, k in switches.items()},
                               changed=[n for n, k in {**names, **switches}.items() if k in user],
                               range={n: [RANGES[k][1], int(DEFAULTS[k]), RANGES[k][2]] for n, k in names.items()}), separators=(",", ":")))
         return 0
@@ -3926,6 +3974,8 @@ def cmd_config(c, args):
         print("usage: omamobile-battery config get | set NAME VALUE | reset NAME (%s)" % ", ".join({**names, **switches}), file=sys.stderr)
         return 2
     try:
+        if args[1:] == ["detail", "on"] and detail_over(c):        # switched on after its end: two weeks more
+            os.unlink(os.path.join(c["STATE_DIR"], lib("detail").UNTIL))
         if user:
             replace_file(USER_CONF_PATH, ["# Written by the Settings app; settings of your own go into battery-stats.conf\n"]
                          + ["%s=%s\n" % x for x in sorted(user.items())])

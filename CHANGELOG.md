@@ -3,6 +3,14 @@
 What changes for someone using the phone, newest first. A version is what `pacman -Q` shows (without the
 final `-1`). Features raise the middle number, fixes the last.
 
+## 0.8.3 (unreleased)
+
+- For two weeks the recorder also notes why the battery drains: the time the phone was awake with its screen off, by the
+  reason it did not sleep; what woke it; sleeps that failed, with the driver; how long the chip reached its deepest states;
+  the parts that stayed powered; screen time by brightness, the connection used, Wi-Fi power saving, the kind of mobile
+  network and the processor's clocks. No names of networks, places or people. Settings > Power & Battery > "Find what
+  drains the battery" switches it off, and after two weeks it ends by itself.
+
 ## 0.7.3 (unreleased)
 
 - `omamobile-battery timeline` has the measured watts in every step, with the screen on, off and asleep, so that the Battery
