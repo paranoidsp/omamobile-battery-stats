@@ -133,12 +133,13 @@ def off_cable(r):
 
 def step(rows):
     """What the Battery page adds up for any stretch: {state: [seconds, mWh, seconds measured, percents], "v": [volts x seconds, seconds]}.
-    Sums, not watts: an average of averages would be wrong. {}: on the cable all the time."""
+    Sums, not watts: an average of averages would be wrong. A state can have
+    mWh without seconds: energy booked to another one before. {}: on the cable all the time."""
     x = Sum()
     for r in rows:
         pw, drop, _off = off_cable(r)
         x.add(r, (pw, drop))
-    out = {k: [round(x.pw[k][0]), round(x.pw[k][1], 1), round(x.pw[k][2]), x.drop[k]] for k in STATES if x.pw.get(k, [0])[0] >= 0.5}
+    out = {k: [round(x.pw[k][0]), round(x.pw[k][1], 1), round(x.pw[k][2]), x.drop[k]] for k in STATES if any(x.pw.get(k, ())) or x.drop[k]}
     if out and x.pw.get("v"):
         out["v"] = [round(y, 1) for y in x.pw["v"]]
     return out

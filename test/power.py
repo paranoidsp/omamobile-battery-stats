@@ -115,6 +115,9 @@ class Power(unittest.TestCase):
                 if whole[k]["W"] is not None:
                     self.assertAlmostEqual(mwh / known * 3.6, whole[k]["W"], 2)
         self.assertEqual(W.step([{"t0": DAY0, "t1": DAY0 + 900, "plug_s": 900}]), {})
+        r = new(DAY0, 900)
+        r["pw"] = dict(r["pw"], sleep=[0, -20.0, 0])
+        self.assertEqual(W.step([r])["sleep"][:3], [0, -20.0, 0], "a correction without seconds counts")
 
     def test_releases(self):
         with tempfile.TemporaryDirectory() as d:
