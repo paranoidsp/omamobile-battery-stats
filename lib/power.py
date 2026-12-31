@@ -131,6 +131,19 @@ def off_cable(r):
     return pw, drop, last
 
 
+def step(rows):
+    """What the Battery page adds up for any stretch: {state: [seconds, mWh, seconds measured, percents], "v": [volts x seconds, seconds]}.
+    Sums, not watts: an average of averages would be wrong. {}: on the cable all the time."""
+    x = Sum()
+    for r in rows:
+        pw, drop, _off = off_cable(r)
+        x.add(r, (pw, drop))
+    out = {k: [round(x.pw[k][0]), round(x.pw[k][1], 1), round(x.pw[k][2]), x.drop[k]] for k in STATES if x.pw.get(k, [0])[0] >= 0.5}
+    if out and x.pw.get("v"):
+        out["v"] = [round(y, 1) for y in x.pw["v"]]
+    return out
+
+
 def releases(path):
     """[(time, "1.2.9")] from pacman's log: what the phone ran. The package only names the release."""
     out = []

@@ -56,7 +56,7 @@ import time
 import zlib
 from itertools import zip_longest
 
-VERSION = "0.6.9"
+VERSION = "0.7.1"
 SCHEMA = "omamobile-battery-stats/1"
 TIMELINE_SCHEMA = "omamobile-battery-timeline/1"
 ROOT = os.environ.get("OMB_ROOT", "")
@@ -3441,9 +3441,9 @@ def timeline(c, hours=24.0, bucket=0, before=0.0, top=40, use=False):
     if hours > 60 * 24 and rows:         # a year that has only begun: what there is, a month at least
         start = max(start, min(end - 30 * 86400, rows[0]["t0"]))
     now = battery_now(c)
+    tuned = load_tuning(c, Sources(c), prof.capacity())
     if now:
         near = rows if hours <= 60 * 24 and hours >= 12 else load_rollups(c, end - PACE_BACK_S)[0]
-        tuned = load_tuning(c, Sources(c), prof.capacity())
         pace = [pace_row(r, (prof.capacity() or 0) * tuned["cap_out"]) for r in near]
         now["est"] = estimate(pace, end, now["capacity"], now["plugged"], now["flow_mA"],
                               prof.capacity(), now["limit"], tuned)
@@ -3479,7 +3479,7 @@ def timeline(c, hours=24.0, bucket=0, before=0.0, top=40, use=False):
     keep = {k for k, _v in sorted(tot.items(), key=lambda kv: -kv[1][1])[:top]}
     for k in sorted(keep, key=lambda k: -tot[k][1]):
         idx(apps, ai, k, [k, tot[k][0]])
-    out = []
+    out, power = [], lib("power")
     for _key, g in groups:
         m = merge(g)
         f = sum(on_battery(r) * (r.get("awake_s", 0) + r.get("susp_s", 0)) for r in g) / max(
@@ -3491,6 +3491,9 @@ def timeline(c, hours=24.0, bucket=0, before=0.0, top=40, use=False):
              "in": round(sum(r.get("chg_mAh", 0) for r in g), 1),
              "on": round(m["scr"]["on_s"]), "awake": round(m["awake_s"]), "susp": round(m["susp_s"]),
              "sok": m["susp"].get("success", 0), "sfail": m["susp"].get("fail", 0)}
+        pw = power.step(g)
+        if pw:
+            b["pw"] = pw
         if f > 0:
             b["p"] = [[idx(parts, pi, k, k), round(v * f, 2), round(m["comp_s"].get(k, 0))]
                       for k, v in m["comp"].items() if v * f >= 0.005]
@@ -3533,7 +3536,7 @@ def timeline(c, hours=24.0, bucket=0, before=0.0, top=40, use=False):
                          round(r.get("scr", {}).get("on_s", 0))])
     evs = [[e[0], e[1], e[2]] for r in rows for e in r.get("events", []) if e[1] >= start]
     return {"schema": TIMELINE_SCHEMA, "version": VERSION, "generated": int(end), "from": int(start), "to": int(end),
-            "capacity_mAh": prof.capacity(), "now": now, "basis": prof.basis,
+            "capacity_mAh": prof.capacity(), "full_mAh": round((prof.capacity() or 0) * tuned["cap_out"]), "now": now, "basis": prof.basis,
             "running": bool(live and os.path.exists(P("/proc/%s" % live.get("pid")))),
             "level": [x for x in lv if x[0] >= start - 3600], "bands": bands(rows), "events": evs,
             "parts": parts, "apps": apps, "wakes": wakes, "users": users, "buckets": out, "before": prev,

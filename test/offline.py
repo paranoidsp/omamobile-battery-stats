@@ -568,6 +568,12 @@ ok(t["level"][-1][1] == int(lvl) and all(0 <= x[1] <= 100 for x in t["level"]), 
 ok(all(a[0] <= b[0] for a, b in zip(t["level"], t["level"][1:], strict=False)), "timeline: levels in order")
 ok(all(b <= a for band in t["bands"].values() for (_x, b, _s), (a, _y, _z) in zip(band, band[1:], strict=False)), "timeline: bands don't overlap")
 ok(t["before"] and all(x[1] <= t["from"] for x in t["before"]), "timeline: the day before, totals only")
+pws = [b["pw"] for b in t["buckets"] if "pw" in b]
+off_s = sum(sum(x[k][0] for k in ("on", "off", "sleep", "mix") if k in x) for x in pws)
+ok(pws and t["full_mAh"] > 1000 and off_s <= 86400 * 1.02 and all(set(x) <= {"on", "off", "sleep", "mix", "v"} for x in pws), "timeline: watts for each step (%d of %d)" % (len(pws), len(t["buckets"])))
+six = omb.timeline(ct, 6.0, 0, 24.0)
+ok(six["to"] - six["from"] == 21600 and 4 <= len(six["buckets"]) < len(t["buckets"]) and six["before"][0][0] < six["from"] - 80000 and six["now"] == t["now"],
+   "timeline: six hours, with the day before in front")
 wk = omb.timeline(ct, 168.0, 3600)
 ok(len(wk["buckets"]) < 220 and len(json.dumps(wk)) < 300000, "timeline: a week in hours (%d steps, %d kB)" % (
     len(wk["buckets"]), len(json.dumps(wk, separators=(",", ":"))) // 1000))

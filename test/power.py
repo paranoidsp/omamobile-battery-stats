@@ -103,6 +103,19 @@ class Power(unittest.TestCase):
     def test_odd_rows(self):
         run([{"t0": DAY0, "t1": DAY0 + 900}, dict(old(DAY0, 900, 0, None), cap0=None), {"t0": 5, "t1": 9}, new(DAY0 + 900, 900)])
 
+    def test_steps_add_up_to_the_whole(self):
+        """The page adds up steps itself: the same watts as from the rows, however they are cut."""
+        rows = [new(DAY0 + i * 900, 900, ma=m) for i, m in enumerate((250, 125, 500, 300))]
+        whole = run(rows)["since"]
+        for cut in (1, 2, 4):
+            steps = [W.step(rows[i:i + cut]) for i in range(0, 4, cut)]
+            for k in ("on", "off", "sleep"):
+                secs, mwh, known = (sum(x[k][j] for x in steps if k in x) for j in range(3))
+                self.assertEqual(secs, whole[k]["s"])
+                if whole[k]["W"] is not None:
+                    self.assertAlmostEqual(mwh / known * 3.6, whole[k]["W"], 2)
+        self.assertEqual(W.step([{"t0": DAY0, "t1": DAY0 + 900, "plug_s": 900}]), {})
+
     def test_releases(self):
         with tempfile.TemporaryDirectory() as d:
             p = pathlib.Path(d, "log")
