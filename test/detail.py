@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: MIT
 """lib/detail.py on a made-up phone: the time awake in the dark by reason, what woke it, failed sleeps, the chip, devices."""
 import importlib.util
-import json
 import pathlib
 import sys
 import tempfile

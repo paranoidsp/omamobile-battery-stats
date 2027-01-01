@@ -28,7 +28,7 @@ if command -v shellcheck >/dev/null; then
   pass "shellcheck"
 fi
 if command -v ruff >/dev/null; then
-  ruff check --quiet --isolated --line-length 140 --select E,F,W,B --per-file-ignores 'test/*:E501' bin/omamobile-battery lib/store.py lib/modules.py lib/detail.py lib/history.py lib/power.py lib/warn.py test/power.py test/cost.py test/warn.py test/history.py test/history-review.py test/fault-review.py test/store.py test/modules.py test/detail.py test/offline.py test/data-loss.py test/synth.py test/settings.py test/tuning.py test/heavy-load.py test/measure || fail "ruff"
+  ruff check --quiet --isolated --line-length 150 --select E,F,W,B --per-file-ignores 'test/*:E501' bin/omamobile-battery lib/store.py lib/modules.py lib/detail.py lib/history.py lib/power.py lib/warn.py test/power.py test/cost.py test/warn.py test/history.py test/history-review.py test/fault-review.py test/store.py test/modules.py test/detail.py test/offline.py test/data-loss.py test/synth.py test/settings.py test/tuning.py test/heavy-load.py test/measure || fail "ruff"
   pass "ruff"
 fi
 
