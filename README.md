@@ -5,7 +5,7 @@ Android-style battery usage for a Linux phone. It shows which apps and which par
 
 It is device-agnostic. Per-device power profiles live in `share/profiles/<dt-compatible>.json`. Device packages can drop their own in `/usr/lib/omamobile/battery-stats.d/<dt-compatible>.json`, and `/etc/omamobile/battery-stats/profile.json` overrides both.
 
-**Status: testing, community package (paranoidsp).** Written for the OnePlus 7 (`oneplus,guacamoleb`) and 7T (`oneplus,hotdogb`), SM8150. The offline tests pass on x86. The sampler was timed read-only on both phones. The package itself is not installed on a phone yet. Written with an AI assistant; a human `Signed-off-by` from the owner is pending. Design notes and accuracy limits are in `docs/decisions/2026-12-19-battery-stats.md` in [paranoidsp/mobile-os](https://github.com/paranoidsp/mobile-os).
+**Status: testing, community package (paranoidsp).** Written for the OnePlus 7 (`oneplus,guacamoleb`) and 7T (`oneplus,hotdogb`), SM8150. The offline tests pass on x86. The sampler was timed read-only on both phones. The package itself is not installed on a phone yet. Written with an AI assistant; a human `Signed-off-by` from the owner is pending. Design notes and accuracy limits are in `docs/decisions/2026-12-19-battery-stats.md` in the notes of the project's working repository.
 
 ## What it measures
 

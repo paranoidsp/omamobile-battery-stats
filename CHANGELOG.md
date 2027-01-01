@@ -3,6 +3,10 @@
 What changes for someone using the phone, newest first. A version is what `pacman -Q` shows (without the
 final `-1`). Features raise the middle number, fixes the last.
 
+## 0.8.4 (unreleased)
+
+- The README no longer points to a repository nobody else can open.
+
 ## 0.8.3 (unreleased)
 
 - For two weeks the recorder also notes why the battery drains: the time the phone was awake with its screen off, by the
